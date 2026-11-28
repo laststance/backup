@@ -258,24 +258,23 @@ test('accepts the exact 100 MiB boundary during whole-source preflight', async (
 })
 
 test.skipIf(process.platform === 'win32')(
-  'recreates a FIFO without opening it and publishes its regular sibling',
+  'rejects a FIFO without blocking or copying earlier entries',
   async () => {
     // Arrange
     const world = await createWorld()
     await put(join(world.source, 'notes', 'a.md'), 'selected\n')
     await runCommand('mkfifo', [join(world.source, 'notes', 'pipe')])
-    // Act
-    await world.cli(['--repo', world.repo, 'notes'])
-    // Assert
-    expect((await lstat(join(world.repo, 'notes', 'pipe'))).isFIFO()).toBe(true)
+    // Act / Assert
+    await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+      'Unsupported filesystem entry',
+    )
     expect(
-      (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
-        .stdout,
-    ).toBe('notes/a.md\n')
+      await lstat(join(world.repo, 'notes')).catch(() => undefined),
+    ).toBeUndefined()
   },
 )
 
-test('overwrites a previously backed-up basename selected from another directory', async () => {
+test('preserves two same-basename files beneath their respective selected directories', async () => {
   // Arrange
   const world = await createWorld()
   await put(join(world.source, 'one', 'foo.md'), 'first\n')
@@ -285,13 +284,13 @@ test('overwrites a previously backed-up basename selected from another directory
   await world.cli(['two/foo.md'])
   // Assert
   expect(
-    (await world.git(['show', 'main~1:foo.md'], world.remote)).stdout,
+    (await world.git(['show', 'main:one/foo.md'], world.remote)).stdout,
   ).toBe('first\n')
-  expect((await world.git(['show', 'main:foo.md'], world.remote)).stdout).toBe(
-    'second\n',
-  )
   expect(
-    await lstat(join(world.repo, 'two')).catch(() => undefined),
+    (await world.git(['show', 'main:two/foo.md'], world.remote)).stdout,
+  ).toBe('second\n')
+  expect(
+    await lstat(join(world.repo, 'foo.md')).catch(() => undefined),
   ).toBeUndefined()
   expect(
     (
