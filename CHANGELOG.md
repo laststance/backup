@@ -17,7 +17,7 @@
 
 ### Fixed
 
-- Select the directory the operating system reaches for a source such as `link/../notes`. The path was normalized as text before, which could select a different directory or accept a path through a missing one.
+- Stop when a source such as `link/../notes` reaches another location through a symlink, or passes through a missing directory. The path was normalized as text before, which could back up a different directory than the one the operating system reaches.
 - Record a file as executable only when its owner may execute it, which is the bit Git stores.
 
 ### Security

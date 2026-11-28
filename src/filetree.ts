@@ -16,7 +16,6 @@ import {
   rmdir,
   symlink,
   unlink,
-  utimes,
 } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { BigIntStats } from 'node:fs'
@@ -201,11 +200,21 @@ export async function scanSource(
       )
   )
     throw new Error(`Invalid destination path: ${JSON.stringify(name)}`)
-  // A fresh operand is resolved as the OS would; '..' after a link can leave the lexical location.
+  // The OS reaches a fresh operand component by component; '..' after a link leaves the written location.
   const path =
     destinationName === undefined
       ? await resolveSourcePath(input)
       : join(await realpath(dirname(resolved)), basename(resolved))
+  if (destinationName === undefined) {
+    const written = await realpath(dirname(resolved))
+      .then((parent) => join(parent, basename(resolved)))
+      .catch(() => undefined)
+    // The destination is named from the path as written, so content from elsewhere would replace an unrelated backup.
+    if (written !== path)
+      throw new Error(
+        `The source ${JSON.stringify(input)} reaches ${JSON.stringify(path)} through a symlink, which is not the path as written. Pass that location directly.`,
+      )
+  }
   if (
     isWithin(repository.directory, path) ||
     isWithin(path, repository.directory) ||
@@ -336,10 +345,6 @@ function assertDisjointSources(
   const foldings = [canonicalKey, (path: string) => path.normalize('NFC')]
   for (const [index, first] of sources.entries())
     for (const second of sources.slice(index + 1)) {
-      if (first.path === second.path)
-        throw new Error(
-          `Two operands select the same source: ${JSON.stringify(first.path)}. Pass it once. No files were copied.`,
-        )
       for (const fold of foldings) {
         const [firstName, secondName] = [fold(first.name), fold(second.name)]
         if (
@@ -351,6 +356,19 @@ function assertDisjointSources(
             `Operands overlap in the backup: ${JSON.stringify(first.name)} and ${JSON.stringify(second.name)}. Pass the containing path once. No files were copied.`,
           )
       }
+      const [firstRoot, secondRoot] = [first, second].map((source) =>
+        source.entries.get(source.name),
+      )
+      // A directory has one name, so equal device and inode mean one directory under two spellings.
+      const isSameDirectory =
+        firstRoot?.kind === 'directory' &&
+        secondRoot?.kind === 'directory' &&
+        firstRoot.signature.split(':', 2).join(':') ===
+          secondRoot.signature.split(':', 2).join(':')
+      if (first.path === second.path || isSameDirectory)
+        throw new Error(
+          `Two operands select the same source: ${JSON.stringify(first.path)}. Pass it once. No files were copied.`,
+        )
     }
 }
 
@@ -368,6 +386,7 @@ function untrackedReplacementMessage(path: string, untracked: string): string {
  * @param path - Repository-relative directory the source replaces with a file or symlink.
  * @param repository - Destination clone.
  * @param isTracked - Whether Git tracks a repository-relative path.
+ * @param canonicalKey - Name folding of the clone volume.
  * @param signal - CLI cancellation signal.
  * @returns Tracked files and symlinks to unlink, and directories to remove, parents before children.
  * @throws When the directory holds an untracked entry or crosses onto another filesystem.
@@ -377,15 +396,26 @@ async function listReplacedDirectory(
   path: string,
   repository: Repository,
   isTracked: (path: string) => boolean,
+  canonicalKey: (path: string) => string,
   signal: AbortSignal,
 ): Promise<Replacement> {
   const files: string[] = []
   const directories: string[] = []
+  // The parent's device: a filesystem mounted on the directory itself would otherwise match its own children.
   const device = (
-    await lstat(join(repository.directory, ...path.split('/')), {
+    await lstat(dirname(join(repository.directory, ...path.split('/'))), {
       bigint: true,
     })
   ).dev
+  if (
+    (
+      await lstat(join(repository.directory, ...path.split('/')), {
+        bigint: true,
+      })
+    ).dev !== device
+  )
+    throw new Error(untrackedReplacementMessage(path, path))
+  const seenKeys = new Set<string>()
   const visit = async (directory: string): Promise<void> => {
     signal.throwIfAborted()
     directories.push(directory)
@@ -409,8 +439,10 @@ async function listReplacedDirectory(
         continue
       }
       // Ignored files, nested repositories and bare repositories all appear as untracked entries.
-      if (!isTracked(child))
+      // Two entries with one folded name cannot both be the tracked path.
+      if (!isTracked(child) || seenKeys.has(canonicalKey(child)))
         throw new Error(untrackedReplacementMessage(path, child))
+      seenKeys.add(canonicalKey(child))
       files.push(child)
     }
   }
@@ -546,6 +578,16 @@ export async function validateDestination(
             throw new Error(
               `Tracked path collision or submodule: ${JSON.stringify(path)}`,
             )
+          // With core.symlinks=false Git checks a tracked link out as a plain file, and the checkout cannot hold the source's link.
+          if (
+            prefix === path &&
+            target.kind === 'symlink' &&
+            mode === '120000' &&
+            replacedKinds.get(path) === 'entry'
+          )
+            throw new Error(
+              `Destination entry type conflicts: ${JSON.stringify(path)} is a tracked symlink that this clone checks out as a file (core.symlinks=false). No files were copied.`,
+            )
           // A tracked file or symlink at the source's own path is rewritten in place by the copy.
           if (prefix === path && target.kind !== 'directory') {
             trackedReplacedKeys.add(canonicalKey(path))
@@ -611,6 +653,7 @@ export async function validateDestination(
             path,
             repository,
             (candidate) => trackedReplacedKeys.has(canonicalKey(candidate)),
+            canonicalKey,
             signal,
           )
         : { files: [path], directories: [] },
@@ -779,8 +822,8 @@ export async function copySource(
       })
       // Git for Windows matches index stat at second granularity, so a same-second rewrite with the same size and creation time looks unchanged and `git add` keeps the stale blob.
       const bumped = new Date(Date.now() + 2_000)
-      if (entry.kind === 'symlink') await lutimes(destination, bumped, bumped)
-      else await utimes(destination, bumped, bumped)
+      // lutimes: a source that became a link after the scan must not have its target's times changed.
+      await lutimes(destination, bumped, bumped)
       const copied = await readEntry(
         destination,
         await lstat(destination, { bigint: true }),
@@ -854,14 +897,20 @@ export async function copySources(
       )
         throw changed(directory)
     for (const file of replacement.files) {
+      signal.throwIfAborted()
       const absoluteFile = join(repository.directory, ...file.split('/'))
+      // A parent swapped for a link since the check above would redirect the unlink.
+      if ((await realpath(dirname(absoluteFile))) !== dirname(absoluteFile))
+        throw changed(file)
       const stats = await maybeLstat(absoluteFile)
       if (!stats || stats.isDirectory()) throw changed(file)
       await unlink(absoluteFile)
     }
     // rmdir refuses a directory that gained an untracked entry after preflight.
-    for (const directory of replacement.directories.toReversed())
+    for (const directory of replacement.directories.toReversed()) {
+      signal.throwIfAborted()
       await rmdir(join(repository.directory, ...directory.split('/')))
+    }
   }
   for (const source of plan.sources)
     await copySource(source, repository, signal)

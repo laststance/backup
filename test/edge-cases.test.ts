@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { chmod, lstat, mkdir, readFile, symlink } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, rm, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createWorld, nodePath, projectRoot, put, useFixtures } from './helpers'
@@ -70,7 +70,10 @@ test('replaces a tracked directory with the source file selected by a file opera
   expect((await world.git(['show', 'main:thing'], world.remote)).stdout).toBe(
     'now a file\n',
   )
-  expect(result.stdout).toContain('Removed 2 paths missing from the source.')
+  expect(result.stdout).toContain(
+    'Replaced 1 entry whose type changed in the source.',
+  )
+  expect(result.stdout).not.toContain('missing from the source')
 })
 
 test('replaces a destination symlink with the source directory without writing through the link', async () => {
@@ -758,5 +761,34 @@ test.skipIf(process.platform === 'win32')(
     expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
       'older\n',
     )
+  },
+)
+
+test('stops before deleting a tracked symlink that the clone checks out as a plain file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'target.txt'), 'target\n')
+  await symlink('target.txt', join(world.source, 'notes', 'link'))
+  await world.cli(['--repo', world.repo, 'notes'])
+  await world.git(['config', 'core.symlinks', 'false'])
+  await rm(join(world.repo, 'notes', 'link'))
+  await world.git(['checkout', '--', 'notes/link'])
+
+  // Act / Assert
+  await expect(world.cli(['notes'])).rejects.toThrow('core.symlinks=false')
+  expect(await readFile(join(world.repo, 'notes', 'link'), 'utf8')).toBe(
+    'target.txt',
+  )
+  expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+})
+
+test.skipIf(process.platform !== 'win32')(
+  'quotes a recovery path for PowerShell so a subexpression in a filename stays text',
+  () => {
+    // Arrange / Act
+    const quoted = quoteShellArgument("$(calc) it's %TEMP%")
+
+    // Assert
+    expect(quoted).toBe("'$(calc) it''s %TEMP%'")
   },
 )

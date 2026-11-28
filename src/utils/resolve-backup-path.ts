@@ -140,6 +140,8 @@ export async function resolveSourcePath(
     else if (component === '.') path = await sourceDirectory(path)
     else path = join(path, component)
   }
+  // A trailing separator asks for a directory, so a regular file there is an error as it is for the OS.
+  if (!selectsDirectory && /[\\/]$/.test(operand)) await sourceDirectory(path)
   const physical = selectsDirectory
     ? path
     : join(await realpath(dirname(path)), basename(path))

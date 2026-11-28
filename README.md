@@ -49,7 +49,7 @@ Relative sources preserve their path from the directory where you run the comman
 | `backup cooking/recipes` | `<clone>/cooking/recipes/…`, recursively |
 | `backup /var/tmp/cooking/too.txt` (outside home) | `<clone>/too.txt` |
 
-Missing parent directories are created automatically. Selecting one file does not copy its siblings. An absolute source outside your home uses its basename. `backup .` and `backup ~` put the selected directory under its own basename rather than merging it into the clone root. The destination name comes from the path as written; resolving a source-parent symlink does not rename it. The source itself is the entry your operating system reaches: in `link/../notes`, `..` is the parent of the directory `link` points to, and a missing directory anywhere in the path stops the run.
+Missing parent directories are created automatically. Selecting one file does not copy its siblings. An absolute source outside your home uses its basename. `backup .` and `backup ~` put the selected directory under its own basename rather than merging it into the clone root. The destination name comes from the path as written; resolving a source-parent symlink does not rename it. The source must be where its written path says: a missing directory anywhere in the path stops the run, and so does a path such as `link/../notes` or `link/.` whose `..` or `.` follows a symlink to another location, because the destination name would no longer describe the content. Pass that location directly.
 
 Relative paths may contain `.` or `..` when normalization stays inside the invocation directory. To select a source outside that directory, use an absolute or home-relative path. Filesystem roots, empty source strings, and ambiguous Windows drive-relative paths such as `C:foo` are rejected. On Windows, native path separators are accepted; a backslash in a POSIX filename remains literal. Use `backup -- -draft.md` for a source beginning with a dash.
 
@@ -110,7 +110,7 @@ A failure before copying starts (validation, synchronization, preflight) leaves 
 2. Undo changes to tracked paths: `git restore --staged --worktree -- <destination>` for a destination the previous commit contains, or `git rm -r --cached --ignore-unmatch -- <destination>` for a first backup. This applies only while HEAD has not advanced; the error names the commit to compare with.
 3. Remove untracked files the copy created: preview with `git clean -n -d -- <destination>`, then `git clean -f -d -- <destination>`.
 
-Copied files that match the clone's ignore rules can remain after step 3. They do not block the next run. Everything backup deletes is tracked, so step 2 brings it back.
+Copied files that match the clone's ignore rules can remain after step 3. They do not block the next run. Everything backup deletes or replaces with another type is tracked, so step 2 brings it back. One overwrite is outside that: an ignored file Git does not track, sitting at a selected path where the source has an entry of the same type, is overwritten by the source, as in earlier releases. On Windows the commands are quoted for PowerShell.
 
 If push fails or its response is lost, local commits remain. Fix authentication, network, branch, or GitHub settings and rerun the same command. It fetches first, recognizes history already accepted by the remote, and pushes remaining commits without creating a duplicate backup commit for unchanged content.
 

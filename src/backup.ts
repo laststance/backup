@@ -29,6 +29,7 @@ import {
 import type { Source } from './filetree'
 import { writeManifest } from './manifest'
 import { quoteShellArgument } from './utils/quote-shell-argument'
+import { readNulRecords } from './utils/read-nul-records'
 
 /** Serializes CLI calls across linked worktrees for {@link backup}, leaving stale locks for explicit recovery.
  * @param repository - Resolved common Git directory shared by worktrees.
@@ -121,7 +122,9 @@ function recoverySteps(
   const added = destinations.filter((path) => !committedDestinations.has(path))
   return [
     `Affected destinations: ${destinations.map((path) => JSON.stringify(path)).join(', ')}. No push was attempted and no files were rolled back.`,
-    'Inspect the clone:',
+    process.platform === 'win32'
+      ? 'Inspect the clone (commands are quoted for PowerShell):'
+      : 'Inspect the clone:',
     command('status', '--short', '--ignored'),
     command('diff'),
     command('diff', '--cached'),
@@ -215,12 +218,18 @@ export async function backup(
     const names = sources.map(({ name }) => name)
     const label = names.join(', ')
     if (originalHead) {
-      const listing = await git(
+      const committed = new Set<string>()
+      await git(
         repository.directory,
         ['ls-tree', '-z', '--name-only', originalHead, '--', ...names],
         signal,
+        {
+          consume: async (output) => {
+            for await (const name of readNulRecords(output)) committed.add(name)
+          },
+        },
       )
-      committedDestinations = new Set(listing.stdout.split('\0'))
+      committedDestinations = committed
     }
     if ((await headCommit(repository, signal)) !== originalHead)
       throw new Error(
@@ -299,10 +308,15 @@ export async function backup(
       ],
       signal,
     )
-    const removedCount = plan.removals.size + plan.replacedIndexPaths.size
-    const removed = removedCount
-      ? ` Removed ${removedCount} ${removedCount === 1 ? 'path' : 'paths'} missing from the source.`
-      : ''
+    const removedCount = plan.removals.size
+    const replacedCount = plan.replacements.size
+    const removed =
+      (removedCount
+        ? ` Removed ${removedCount} ${removedCount === 1 ? 'path' : 'paths'} missing from the source.`
+        : '') +
+      (replacedCount
+        ? ` Replaced ${replacedCount} ${replacedCount === 1 ? 'entry' : 'entries'} whose type changed in the source.`
+        : '')
     return `Backed up ${JSON.stringify(label)} to ${config.githubRepository} (${config.branch}, ${commit.slice(0, 12)}).${removed} All pending branch commits were pushed.`
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)

@@ -458,6 +458,41 @@ test('copies and deletes nothing when a later source is missing', async () => {
   expect((await world.git(['rev-parse', 'HEAD'])).stdout).toBe(head)
 })
 
+test('stops when a parent traversal in the source follows a symlink to another directory', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'mine.md'), 'mine\n')
+  await put(join(world.root, 'elsewhere', 'notes', 'theirs.md'), 'theirs\n')
+  await mkdir(join(world.root, 'elsewhere', 'inner'))
+  await symlink(
+    join(world.root, 'elsewhere', 'inner'),
+    join(world.source, 'link'),
+    'dir',
+  )
+
+  // Act / Assert
+  await expect(
+    world.cli(['--repo', world.repo, 'link/../notes']),
+  ).rejects.toThrow('through a symlink')
+  expect(
+    await lstat(join(world.repo, 'notes')).catch(() => undefined),
+  ).toBeUndefined()
+})
+
+test('stops when a trailing separator asks for a directory but the source is a file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'plain.md'), 'file\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'plain.md/'])).rejects.toThrow(
+    'Backup failed during preflight',
+  )
+  expect(
+    await lstat(join(world.repo, 'plain.md')).catch(() => undefined),
+  ).toBeUndefined()
+})
+
 test('stops when a parent traversal in the source passes through a missing directory', async () => {
   // Arrange
   const world = await createWorld()
