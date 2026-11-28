@@ -1,7 +1,14 @@
 import { expect, test } from 'bun:test'
-import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, parse, relative, resolve, sep } from 'node:path'
+import { join, sep } from 'node:path'
 import {
   resolveBackupPath,
   resolveSourcePath,
@@ -14,45 +21,79 @@ const cwd = windows
   : '/home/example/workspace'
 
 test.each([
-  ['cooking/too.txt', 'too.txt'],
-  ['./cooking/too.txt', 'too.txt'],
-  ['cooking/recipes/', process.platform === 'darwin' ? '.' : 'recipes'],
-  ['cooking//./recipes/../too.txt', 'too.txt'],
-  ['cooking/ お茶 .txt ', ' お茶 .txt '],
-  ['-drafts/-recipe.txt', '-recipe.txt'],
-  ['~other/too.txt', 'too.txt'],
-  ['.', '.'],
-  ['../too.txt', 'too.txt'],
+  ['cooking/too.txt', 'cooking/too.txt'],
+  ['./cooking/too.txt', 'cooking/too.txt'],
+  ['cooking/recipes/', 'cooking/recipes'],
+  ['cooking//./recipes/../too.txt', 'cooking/too.txt'],
+  ['cooking/ お茶 .txt ', 'cooking/ お茶 .txt '],
+  ['-drafts/-recipe.txt', '-drafts/-recipe.txt'],
+  ['~other/too.txt', '~other/too.txt'],
+  ['.', 'workspace'],
+  ['cooking/..', 'workspace'],
+])('preserves the selected relative hierarchy for %j', (input, expected) => {
+  // Arrange / Act
+  const result = resolveBackupPath(input, { cwd, home })
+  // Assert
+  expect(result.name).toBe(expected)
+})
+
+test.each([
+  '~/cooking/too.txt',
+  '~//cooking/too.txt',
+  ...(windows ? ['~\\cooking/too.txt', '~\\\\cooking/too.txt'] : []),
+  windows
+    ? 'C:\\Users\\example\\cooking\\too.txt'
+    : '/home/example/cooking/too.txt',
 ])(
-  'maps the operand %j into the registered directory as cp does',
-  (input, expected) => {
+  'places a home-contained source beneath cooking independently of the working directory (%j)',
+  (input) => {
     // Arrange / Act
-    const result = resolveBackupPath(input, { cwd })
+    const result = resolveBackupPath(input, { cwd, home })
     // Assert
-    expect(result.name).toBe(expected)
+    expect(result).toEqual({
+      path: windows
+        ? 'C:\\Users\\example\\cooking\\too.txt'
+        : '/home/example/cooking/too.txt',
+      name: 'cooking/too.txt',
+    })
   },
 )
 
-test.each(['~', '~/cooking/too.txt', '~//cooking/too.txt'])(
-  'passes a quoted tilde to the filesystem literally (%j)',
+test.each(['~', '~/', home])(
+  'preserves the selected home root basename for %j',
   (input) => {
     // Arrange / Act
-    const result = resolveBackupPath(input, { cwd })
+    const result = resolveBackupPath(input, { cwd, home })
     // Assert
-    expect(result.path).toBe(cwd + sep + input)
-    expect(result.name).toBe(input === '~' ? '~' : 'too.txt')
+    expect(result).toEqual({ path: home, name: 'example' })
   },
 )
 
 test.each([
-  home + sep + 'too.txt',
-  windows ? 'C:\\temp\\too.txt' : '/var/tmp/too.txt',
-])('places an absolute file in the clone by basename (%j)', (input) => {
-  // Arrange / Act
-  const result = resolveBackupPath(input, { cwd })
-  // Assert
-  expect(result).toEqual({ path: input, name: 'too.txt' })
-})
+  windows ? 'C:\\temp\\cooking\\too.txt' : '/var/tmp/cooking/too.txt',
+  windows
+    ? 'C:\\Users\\example-other\\cooking\\too.txt'
+    : '/home/example-other/cooking/too.txt',
+  '~/../example-other/cooking/too.txt',
+])(
+  'uses the basename for absolute sources outside the home boundary (%j)',
+  (input) => {
+    // Arrange / Act
+    const result = resolveBackupPath(input, { cwd, home })
+    // Assert
+    expect(result.name).toBe('too.txt')
+  },
+)
+
+test.each(['../too.txt', 'cooking/../../too.txt'])(
+  'rejects a relative escape before choosing a backup path (%j)',
+  (input) => {
+    // Arrange / Act / Assert
+    expect(() => resolveBackupPath(input, { cwd, home })).toThrow(
+      'Use an absolute or home-relative path instead',
+    )
+  },
+)
 
 test.each([
   '.git/../too.txt',
@@ -62,7 +103,7 @@ test.each([
   'rejects a metadata component even when normalization removes it (%j)',
   (input) => {
     // Arrange / Act / Assert
-    expect(() => resolveBackupPath(input, { cwd })).toThrow(
+    expect(() => resolveBackupPath(input, { cwd, home })).toThrow(
       'Git metadata alias',
     )
   },
@@ -70,9 +111,9 @@ test.each([
 
 test('rejects a metadata component in the invocation prefix before normalization', () => {
   // Arrange / Act / Assert
-  expect(() => resolveBackupPath('too.txt', { cwd: `${cwd}/.git/..` })).toThrow(
-    'Git metadata alias',
-  )
+  expect(() =>
+    resolveBackupPath('too.txt', { cwd: `${cwd}/.git/..`, home }),
+  ).toThrow('Git metadata alias')
 })
 
 test.each([
@@ -80,16 +121,16 @@ test.each([
   [windows ? 'C:\\' : '/', 'filesystem root'],
 ])('rejects an invalid source %j before copying', (input, message) => {
   // Arrange / Act / Assert
-  expect(() => resolveBackupPath(input, { cwd })).toThrow(message)
+  expect(() => resolveBackupPath(input, { cwd, home })).toThrow(message)
 })
 
 test.skipIf(windows)('retains literal backslashes in POSIX filenames', () => {
   // Arrange / Act
-  const result = resolveBackupPath('cooking/a\\b.txt', { cwd })
+  const result = resolveBackupPath('cooking/a\\b.txt', { cwd, home })
   // Assert
   expect(result).toEqual({
     path: '/home/example/workspace/cooking/a\\b.txt',
-    name: 'a\\b.txt',
+    name: 'cooking/a\\b.txt',
   })
 })
 
@@ -97,46 +138,45 @@ test.skipIf(!windows).each(['C:foo', 'C:', 'D:folder\\foo'])(
   'rejects ambiguous Windows drive-relative source %j',
   (input) => {
     // Arrange / Act / Assert
-    expect(() => resolveBackupPath(input, { cwd })).toThrow('Drive-relative')
+    expect(() => resolveBackupPath(input, { cwd, home })).toThrow(
+      'Drive-relative',
+    )
   },
 )
 
-test
-  .skipIf(!windows)
-  .each([
-    '//server/share',
-    '//server/share/',
-    '\\\\server\\share',
-    '\\\\server\\share\\',
-    'C:/',
-  ])('rejects Windows filesystem roots before scanning (%j)', (input) => {
-  // Arrange / Act / Assert
-  expect(() => resolveBackupPath(input, { cwd })).toThrow('filesystem root')
-})
-
 test.skipIf(!windows)(
-  'parses native drive paths and UNC shares by basename',
+  'parses native drive paths and UNC shares using their home boundary',
   () => {
     // Arrange / Act / Assert
     expect(
-      resolveBackupPath('C:\\Users\\example\\cooking\\too.txt', { cwd }),
+      resolveBackupPath('C:\\Users\\example\\cooking\\too.txt', { cwd, home }),
     ).toEqual({
       path: 'C:\\Users\\example\\cooking\\too.txt',
-      name: 'too.txt',
+      name: 'cooking/too.txt',
     })
     expect(
       resolveBackupPath('\\\\server\\share\\cooking\\too.txt', {
         cwd,
+        home: '\\\\server\\share',
       }),
     ).toEqual({
       path: '\\\\server\\share\\cooking\\too.txt',
-      name: 'too.txt',
+      name: 'cooking/too.txt',
     })
+    expect(() =>
+      resolveBackupPath('\\\\server\\share\\', { cwd, home }),
+    ).toThrow('filesystem root')
+    expect(() => resolveBackupPath('//server/share/', { cwd, home })).toThrow(
+      'filesystem root',
+    )
+    expect(() => resolveBackupPath('//server/share', { cwd, home })).toThrow(
+      'filesystem root',
+    )
     expect(
-      resolveBackupPath('\\Users\\example\\cooking\\too.txt', { cwd }),
+      resolveBackupPath('\\Users\\example\\cooking\\too.txt', { cwd, home }),
     ).toEqual({
       path: 'C:\\Users\\example\\cooking\\too.txt',
-      name: 'too.txt',
+      name: 'cooking/too.txt',
     })
   },
 )
@@ -145,7 +185,7 @@ test.skipIf(windows)(
   'preserves a literal POSIX filename beginning with tilde and backslash',
   () => {
     // Arrange / Act
-    const result = resolveBackupPath('~\\notes.txt', { cwd })
+    const result = resolveBackupPath('~\\notes.txt', { cwd, home })
     // Assert
     expect(result).toEqual({
       path: '/home/example/workspace/~\\notes.txt',
@@ -154,33 +194,95 @@ test.skipIf(windows)(
   },
 )
 
-test('checks the physical directory after symlink and parent traversal select a different root', async () => {
+test('selects the directory the operating system reaches when a parent traversal follows a symlink', async () => {
   // Arrange
   const fixture = await realpath(
     await mkdtemp(join(tmpdir(), 'backup-root-test-')),
   )
   try {
-    const root = parse(fixture).root
-    const alias = join(fixture, 'alias')
-    const selected = join(fixture, 'selected')
-    const depth = relative(root, alias).split(sep).length
-    const nested = join(selected, ...Array<string>(depth).fill('child'))
-    await mkdir(nested, { recursive: true })
-    await symlink(nested, alias, 'junction')
-    const operand = alias + sep + ('..' + sep).repeat(depth) + '.'
-    const rootLink = join(fixture, 'root-link')
-    await symlink(root, rootLink, 'junction')
-
-    // Act / Assert
-    expect(resolve(operand)).toBe(root)
-    const mapped = resolveBackupPath(operand)
-    expect(mapped.name).toBe('.')
-    expect(await resolveSourcePath(mapped.path)).toBe(selected)
-    await expect(resolveSourcePath(rootLink + sep + '.')).rejects.toThrow(
-      'filesystem root',
+    await mkdir(join(fixture, 'selected', 'child'), { recursive: true })
+    await mkdir(join(fixture, 'selected', 'choice'))
+    await mkdir(join(fixture, 'choice'))
+    await symlink(
+      join(fixture, 'selected', 'child'),
+      join(fixture, 'alias'),
+      'junction',
     )
-    expect(await resolveSourcePath(rootLink)).toBe(rootLink)
+    const operand = ['alias', '..', 'choice'].join(sep)
+
+    // Act
+    const mapped = resolveBackupPath(operand, { cwd: fixture, home })
+    const physical = await resolveSourcePath(operand, { cwd: fixture, home })
+
+    // Assert
+    expect(mapped.name).toBe('choice')
+    expect(physical).toBe(join(fixture, 'selected', 'choice'))
   } finally {
     await rm(fixture, { recursive: true, force: true })
   }
 })
+
+test('keeps a selected leaf symlink as the source instead of its target', async () => {
+  // Arrange
+  const fixture = await realpath(
+    await mkdtemp(join(tmpdir(), 'backup-root-test-')),
+  )
+  try {
+    await mkdir(join(fixture, 'target'))
+    await symlink(join(fixture, 'target'), join(fixture, 'link'), 'junction')
+
+    // Act
+    const physical = await resolveSourcePath('link', { cwd: fixture, home })
+
+    // Assert
+    expect(physical).toBe(join(fixture, 'link'))
+  } finally {
+    await rm(fixture, { recursive: true, force: true })
+  }
+})
+
+// Generated by /ship Step 7.
+// Value: protects=an operand that climbs out of a regular file fails as the OS would instead of selecting a sibling; fails_when=resolveSourcePath stops checking that a traversed component is a directory; why_new=existing resolveSourcePath tests traverse only directories and links; seam=none; no_claim=Windows drive handling (POSIX separators only)
+test('rejects an operand that treats a regular file as a directory before climbing out of it', async () => {
+  // Arrange
+  const fixture = await realpath(
+    await mkdtemp(join(tmpdir(), 'backup-root-test-')),
+  )
+  try {
+    await writeFile(join(fixture, 'plain.md'), 'file\n')
+    await mkdir(join(fixture, 'notes'))
+    const operand = ['plain.md', '..', 'notes'].join(sep)
+
+    // Act
+    const result = resolveSourcePath(operand, { cwd: fixture, home })
+
+    // Assert
+    await expect(result).rejects.toMatchObject({ code: 'ENOTDIR' })
+  } finally {
+    await rm(fixture, { recursive: true, force: true })
+  }
+})
+
+test.skipIf(windows)(
+  'selects a regular file whose name ends with a backslash on POSIX',
+  async () => {
+    // Arrange
+    const fixture = await realpath(
+      await mkdtemp(join(tmpdir(), 'backup-root-test-')),
+    )
+    try {
+      await writeFile(join(fixture, 'notes\\'), 'file\n')
+
+      // Act
+      const physical = await resolveSourcePath('notes\\', {
+        cwd: fixture,
+        home,
+      })
+
+      // Assert
+      expect(physical).toBe(join(fixture, 'notes\\'))
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  },
+)

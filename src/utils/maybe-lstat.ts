@@ -2,7 +2,7 @@ import { lstat } from 'node:fs/promises'
 
 /** Distinguishes absent entries from filesystem failures during {@link scanSource} and destination validation.
  * @param path - Entry to inspect without following a symlink.
- * @returns Entry metadata, or undefined when the path has no accessible directory entry.
+ * @returns Entry metadata, or undefined when the path has no directory entry, including below a file.
  * @example await maybeLstat("/missing") // => undefined
  */
 export async function maybeLstat(path: string) {

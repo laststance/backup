@@ -8,11 +8,17 @@ import { version } from '../package.json'
 
 const HELP = `Usage: backup [--repo <directory>] <source> [<source> ...]
 
-Copy sources into the registered private clone as with cp -R SOURCE... <clone>/,
-then commit and push. A nested file is copied under its basename. Directories
-merge with existing content. Destination-only files stay in place.
-Use dir/. to copy a directory's contents directly into the clone.
-Symlinks are copied as links. Git metadata is excluded.
+Copy sources into an existing private GitHub clone, commit once, and push.
+Each run records the sources as they are now.
+Relative sources retain their path below the current working directory.
+Absolute sources beneath home (including ~/) retain their path below home;
+absolute sources outside home use their basename. Missing parents are created.
+Existing parents must be directories, not files, symlinks, or submodules;
+Git metadata paths and conflicting tracked spellings are rejected.
+A directory source deletes tracked files it no longer contains.
+A destination entry of another type is replaced by the source's entry.
+Paths outside the selected paths are kept. Sources must not overlap.
+A missing or unreadable source stops the run before anything is copied.
 
 Options:
   --repo <directory>  Register an existing private clone (alone: setup only)
@@ -24,6 +30,7 @@ Examples:
   backup cooking/too.txt
   backup ~/cooking/too.txt
   backup ./notes
+  backup notes cooking/too.txt
   backup -- -draft.md
 
 Requires Node >=24, Git >=2.31, and authenticated GitHub CLI (gh).

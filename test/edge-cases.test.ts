@@ -1,40 +1,198 @@
 import { expect, test } from 'bun:test'
-import { chmod, lstat, mkdir, readFile, symlink } from 'node:fs/promises'
+import { chmod, lstat, mkdir, readFile, rm, symlink } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createWorld, nodePath, projectRoot, put, useFixtures } from './helpers'
 import { runCommand } from '../src/utils/run-command'
 import { readNulRecords } from '../src/utils/read-nul-records'
+import { maybeLstat } from '../src/utils/maybe-lstat'
+import { quoteShellArgument } from '../src/utils/quote-shell-argument'
 
 useFixtures()
 
-test('shows how to find an ignored file copied before another operand fails', async () => {
+test.each([
+  ['file', 'directory', '100644 notes/a.md\n100644 notes/z\n'],
+  ['file', 'symlink', '100644 notes/a.md\n100644 notes/z\n'],
+  ['directory', 'file', '100644 notes/a.md\n100644 notes/z/file.md\n'],
+  ['directory', 'symlink', '100644 notes/a.md\n100644 notes/z/file.md\n'],
+  ['symlink', 'file', '100644 notes/a.md\n120000 notes/z\n'],
+  ['symlink', 'directory', '100644 notes/a.md\n120000 notes/z\n'],
+])(
+  'publishes the source %s where the clone tracked a %s',
+  async (sourceKind, destinationKind, expectedTree) => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+    await put(join(world.source, 'notes', 'a.md'), 'current\n')
+    for (const [root, kind] of [
+      [world.source, sourceKind],
+      [world.repo, destinationKind],
+    ]) {
+      if (!root) throw new Error('Missing fixture root')
+      const path = join(root, 'notes', 'z')
+      if (kind === 'directory') await put(join(path, 'file.md'), 'nested\n')
+      else if (kind === 'symlink') await symlink('../missing', path)
+      else await put(path, 'regular\n')
+    }
+    await world.commit()
+
+    // Act
+    await world.cli(['--repo', world.repo, 'notes'])
+
+    // Assert
+    const tree = (await world.git(['ls-tree', '-r', 'main'], world.remote))
+      .stdout
+    expect(tree.replaceAll(/ blob [0-9a-f]+\t/g, ' ')).toBe(expectedTree)
+    expect(
+      (await world.git(['show', 'main:notes/a.md'], world.remote)).stdout,
+    ).toBe('current\n')
+    expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+  },
+)
+
+test('replaces a tracked directory with the source file selected by a file operand', async () => {
   // Arrange
   const world = await createWorld()
-  await put(join(world.repo, '.gitignore'), '*.log\n')
+  await put(join(world.repo, 'thing', 'a.md'), 'old a\n')
+  await put(join(world.repo, 'thing', 'deep', 'b.md'), 'old b\n')
+  await put(join(world.repo, 'other.md'), 'unselected\n')
   await world.commit()
-  await put(join(world.source, 'debug.log'), 'partial result\n')
+  await put(join(world.source, 'thing'), 'now a file\n')
 
   // Act
-  const result = world.cli(['--repo', world.repo, 'debug.log', 'missing'])
+  const result = await world.cli(['--repo', world.repo, 'thing'])
 
   // Assert
-  await expect(result).rejects.toThrow('git status --short --ignored')
-  await expect(result).rejects.toThrow(
-    'If a source is missing, restore it or omit that operand.',
-  )
-  expect((await world.git(['status', '--short', '--ignored'])).stdout).toBe(
-    '!! debug.log\n',
-  )
-  expect(await readFile(join(world.repo, 'debug.log'), 'utf8')).toBe(
-    'partial result\n',
-  )
-  expect((await world.git(['for-each-ref'], world.remote)).stdout).toBe('')
-
-  await world.cli(['debug.log'])
   expect(
-    (await world.git(['show', 'main:debug.log'], world.remote)).stdout,
-  ).toBe('partial result\n')
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('other.md\nthing\n')
+  expect((await world.git(['show', 'main:thing'], world.remote)).stdout).toBe(
+    'now a file\n',
+  )
+  expect(result.stdout).toContain(
+    'Replaced 1 entry whose type changed in the source.',
+  )
+  expect(result.stdout).not.toContain('missing from the source')
+})
+
+test('replaces a destination symlink with the source directory without writing through the link', async () => {
+  // Arrange
+  const world = await createWorld()
+  await mkdir(join(world.root, 'outside'))
+  await mkdir(join(world.repo, 'notes'))
+  await symlink(
+    join(world.root, 'outside'),
+    join(world.repo, 'notes', 'z'),
+    'dir',
+  )
+  await world.commit()
+  await put(join(world.source, 'notes', 'z', 'file.md'), 'inside the clone\n')
+
+  // Act
+  await world.cli(['--repo', world.repo, 'notes'])
+
+  // Assert
+  expect(
+    await lstat(join(world.root, 'outside', 'file.md')).catch(() => undefined),
+  ).toBeUndefined()
+  expect(
+    await readFile(join(world.repo, 'notes', 'z', 'file.md'), 'utf8'),
+  ).toBe('inside the clone\n')
+})
+
+test('stops without deleting anything when a directory to replace holds an ignored file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, '.gitignore'), '*.tmp\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+  await put(join(world.repo, 'notes', 'z', 'file.md'), 'tracked\n')
+  await world.commit()
+  await put(join(world.repo, 'notes', 'z', 'cache.tmp'), 'only copy\n')
+  await put(join(world.source, 'notes', 'a.md'), 'current\n')
+  await put(join(world.source, 'notes', 'z'), 'now a file\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+    'Git does not track "notes/z/cache.tmp"',
+  )
+  expect(
+    await readFile(join(world.repo, 'notes', 'z', 'cache.tmp'), 'utf8'),
+  ).toBe('only copy\n')
+  expect(
+    await readFile(join(world.repo, 'notes', 'z', 'file.md'), 'utf8'),
+  ).toBe('tracked\n')
+  expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
+    'older\n',
+  )
+  expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+})
+
+test('keeps a nested repository when the source has a file at its ignored directory', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, '.gitignore'), '/notes/z/\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+  await world.commit()
+  await mkdir(join(world.repo, 'notes', 'z'))
+  await world.git(['init', '-b', 'main'], join(world.repo, 'notes', 'z'))
+  await put(join(world.source, 'notes', 'z'), 'now a file\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+    'Cannot replace "notes/z"',
+  )
+  expect(
+    (await lstat(join(world.repo, 'notes', 'z', '.git'))).isDirectory(),
+  ).toBe(true)
+})
+
+test('stops when the source has a directory where the clone keeps an ignored untracked file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, '.gitignore'), 'build\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+  await world.commit()
+  await put(join(world.repo, 'notes', 'build'), 'local artifact\n')
+  await put(join(world.source, 'notes', 'build', 'out.md'), 'directory\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+    'Git does not track "notes/build"',
+  )
+  expect(await readFile(join(world.repo, 'notes', 'build'), 'utf8')).toBe(
+    'local artifact\n',
+  )
+})
+
+test.skipIf(process.platform === 'win32')(
+  'records a file as non-executable when only group and others may execute it',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.source, 'tool.sh'), '#!/bin/sh\n')
+    await chmod(join(world.source, 'tool.sh'), 0o674)
+
+    // Act
+    await world.cli(['--repo', world.repo, 'tool.sh'])
+
+    // Assert
+    expect(
+      (await world.git(['ls-tree', 'main', 'tool.sh'], world.remote)).stdout,
+    ).toStartWith('100644 blob ')
+  },
+)
+
+test('treats a path below a regular file as absent instead of failing', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'plain.md'), 'file\n')
+
+  // Act
+  const stats = await maybeLstat(join(world.source, 'plain.md', 'child'))
+
+  // Assert
+  expect(stats).toBeUndefined()
 })
 
 test.skipIf(process.platform === 'win32')(
@@ -76,6 +234,39 @@ test.skipIf(process.platform === 'win32')(
       (await world.git(['show', 'main:notes/locked/new.md'], world.remote))
         .stdout,
     ).toBe('copy after repair\n')
+  },
+)
+
+test.skipIf(process.platform === 'win32')(
+  'stops before committing when a file missing from the directory source cannot be deleted',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.repo, 'notes', 'a.md'), 'deletable\n')
+    await put(join(world.repo, 'notes', 'locked', 'b.md'), 'undeletable\n')
+    await world.commit()
+    await put(join(world.source, 'notes', 'new.md'), 'new\n')
+    const locked = join(world.repo, 'notes', 'locked')
+    await chmod(locked, 0o500)
+    try {
+      // Act / Assert
+      await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+        'Could not delete "notes/locked/b.md" from the clone',
+      )
+      expect(await readFile(join(locked, 'b.md'), 'utf8')).toBe('undeletable\n')
+      expect(
+        (await world.git(['rev-list', '--count', 'HEAD'])).stdout.trim(),
+      ).toBe('1')
+      expect(
+        (
+          await world
+            .git(['show-ref'], world.remote)
+            .catch(() => ({ stdout: '' }))
+        ).stdout,
+      ).toBe('')
+    } finally {
+      await chmod(locked, 0o755)
+    }
   },
 )
 
@@ -381,6 +572,7 @@ test.skipIf(process.platform === 'win32')(
 )
 
 test.each([
+  ['../cooking/too.txt', 'Use an absolute or home-relative path'],
   ['', 'source path cannot be empty'],
   [process.platform === 'win32' ? 'C:\\' : '/', 'filesystem root'],
   ['cooking/.git/../too.txt', 'Git metadata alias'],
@@ -438,8 +630,10 @@ test.each(['file', 'symlink', 'submodule'])(
       await world.git(['commit', '-m', 'track submodule'])
     }
     // Act / Assert
-    await expect(world.cli(['--repo', world.repo, 'cooking'])).rejects.toThrow(
-      kind === 'submodule' ? 'submodule' : 'failed during copying',
+    await expect(
+      world.cli(['--repo', world.repo, 'cooking/too.txt']),
+    ).rejects.toThrow(
+      kind === 'submodule' ? 'submodule' : 'entry type conflicts',
     )
     expect(
       await lstat(join(world.root, 'outside', 'too.txt')).catch(
@@ -469,7 +663,7 @@ test.each(['--assume-unchanged', '--skip-worktree'])(
     await world.cli(['--repo', world.repo, 'cooking/too.txt'])
     // Assert
     expect(
-      (await world.git(['show', 'main:too.txt'], world.remote)).stdout,
+      (await world.git(['show', 'main:cooking/too.txt'], world.remote)).stdout,
     ).toBe('selected\n')
     expect(
       await readFile(join(world.repo, 'cooking', 'keep.txt'), 'utf8'),
@@ -494,7 +688,11 @@ test.skipIf(process.platform === 'win32')(
     await chmod(locked, 0o500)
     try {
       // Act
-      const result = world.cli(['--repo', world.repo, 'cooking'])
+      const result = world.cli([
+        '--repo',
+        world.repo,
+        'cooking/recipes/too.txt',
+      ])
 
       // Assert
       await expect(result).rejects.toThrow('Backup failed during copying')
@@ -519,5 +717,89 @@ test.skipIf(process.platform === 'win32')(
       // Restore fixture permissions so cleanup can remove the temporary directory.
       await chmod(locked, 0o755)
     }
+  },
+)
+
+// Generated by /ship Step 7.
+// Value: protects=a printed recovery command names a destination containing a single quote exactly; fails_when=quoteShellArgument stops closing and reopening quotes around an embedded apostrophe; why_new=the recovery end-to-end test only covers '*' and plain names; seam=none; no_claim=Windows cmd/PowerShell quoting (POSIX sh only)
+test.skipIf(process.platform === 'win32')(
+  'quotes a recovery path with an apostrophe and a glob so the shell passes it unchanged',
+  async () => {
+    // Arrange
+    const destination = "it's * $HOME"
+
+    // Act
+    const result = await runCommand('sh', [
+      '-c',
+      `printf %s ${quoteShellArgument(destination)}`,
+    ])
+
+    // Assert
+    expect(result.stdout).toBe("it's * $HOME")
+  },
+)
+
+// Generated by /ship Step 7.
+// Value: protects=a FIFO at a selected destination path stops the run before anything is copied or replaced; fails_when=validateDestination classifies a special file as a file or replaceable entry; why_new=type-replacement tests cover only files, directories and symlinks; seam=none; no_claim=sockets and device nodes (FIFO stands in for every special file)
+test.skipIf(process.platform === 'win32')(
+  'stops before copying when the clone has a named pipe where the source has a file',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.repo, '.gitignore'), 'z\n')
+    await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+    await world.commit()
+    await runCommand('mkfifo', [join(world.repo, 'notes', 'z')])
+    await put(join(world.source, 'notes', 'a.md'), 'current\n')
+    await put(join(world.source, 'notes', 'z'), 'regular\n')
+
+    // Act / Assert
+    await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+      'Unsupported destination entry: "notes/z"',
+    )
+    expect((await lstat(join(world.repo, 'notes', 'z'))).isFIFO()).toBe(true)
+    expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
+      'older\n',
+    )
+  },
+)
+
+test('stops before deleting a tracked symlink that the clone checks out as a plain file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'target.txt'), 'target\n')
+  await symlink('target.txt', join(world.source, 'notes', 'link'))
+  await world.cli(['--repo', world.repo, 'notes'])
+  await world.git(['config', 'core.symlinks', 'false'])
+  await rm(join(world.repo, 'notes', 'link'))
+  await world.git(['checkout', '--', 'notes/link'])
+
+  // Act / Assert
+  await expect(world.cli(['notes'])).rejects.toThrow('core.symlinks=false')
+  expect(await readFile(join(world.repo, 'notes', 'link'), 'utf8')).toBe(
+    'target.txt',
+  )
+  expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+})
+
+test.skipIf(process.platform !== 'win32')(
+  'quotes a recovery path for PowerShell so a subexpression in a filename stays text',
+  () => {
+    // Arrange / Act
+    const quoted = quoteShellArgument("$(calc) it's %TEMP%")
+
+    // Assert
+    expect(quoted).toBe("'$(calc) it''s %TEMP%'")
+  },
+)
+
+test.skipIf(process.platform !== 'win32')(
+  'quotes a recovery path for PowerShell so a typographic apostrophe in a filename cannot end the argument',
+  () => {
+    // Arrange / Act
+    const quoted = quoteShellArgument('notes’; Write-Output INJECTED; #')
+
+    // Assert
+    expect(quoted).toBe("'notes’’; Write-Output INJECTED; #'")
   },
 )

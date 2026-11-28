@@ -22,19 +22,14 @@ import {
 import type { Repository } from './git'
 import {
   copySources,
-  isSourceReadError,
   scanSource,
   stageSource,
+  validateDestination,
 } from './filetree'
-import type { Entry, Source } from './filetree'
-import { resolveBackupPath } from './utils/resolve-backup-path'
+import type { Source } from './filetree'
 import { writeManifest } from './manifest'
-import {
-  clearPendingModes,
-  recoverPendingModes,
-  restoreCopiedModes,
-  savePendingModes,
-} from './restored-modes'
+import { quoteShellArgument } from './utils/quote-shell-argument'
+import { readNulRecords } from './utils/read-nul-records'
 
 /** Serializes CLI calls across linked worktrees for {@link backup}, leaving stale locks for explicit recovery.
  * @param repository - Resolved common Git directory shared by worktrees.
@@ -94,22 +89,71 @@ async function validateRegistration(
   repository: Repository,
   config: BackupConfig,
   signal: AbortSignal,
-  recoverModes = false,
 ): Promise<void> {
   if ((await currentBranch(repository, signal)) !== config.branch)
     throw new Error(
       `The checked-out branch changed. Check out ${JSON.stringify(config.branch)} or register again.`,
     )
-  await verifyGitHub(repository, signal, config.repositoryId)
-  if (recoverModes) await recoverPendingModes(repository, signal)
   await assertClean(repository, signal)
+  await verifyGitHub(repository, signal, config.repositoryId)
 }
 
-/** Registers or backs up selected sources for the CLI, publishing only a verified commit of exact selected content.
- * @param options - Explicit destination overrides registration; a missing source registers only.
+/** Writes the steps that undo a failed copy or staging for {@link backup}, which never rolls back on its own.
+ * @param repository - Clone the commands run in.
+ * @param destinations - Repository-relative destination of every operand of the run.
+ * @param committedDestinations - The destinations HEAD contained before the run; only those can be restored from HEAD.
+ * @param originalHead - HEAD before the run; undefined for a clone without commits.
+ * @returns Shell-quoted commands with literal pathspecs, so a destination named '*' selects only itself.
+ * @example recoverySteps(repository, ['notes'], new Set(['notes']), 'abc123')
+ */
+function recoverySteps(
+  repository: Repository,
+  destinations: readonly string[],
+  committedDestinations: ReadonlySet<string>,
+  originalHead: string | undefined,
+): string {
+  const command = (...argumentsList: string[]) =>
+    `  ${['git', '-C', repository.directory, ...argumentsList].map(quoteShellArgument).join(' ')}`
+  const literal = (subcommand: string[], paths: readonly string[]) =>
+    command('--literal-pathspecs', ...subcommand, '--', ...paths)
+  const committed = destinations.filter((path) =>
+    committedDestinations.has(path),
+  )
+  const added = destinations.filter((path) => !committedDestinations.has(path))
+  return [
+    `Affected destinations: ${destinations.map((path) => JSON.stringify(path)).join(', ')}. No push was attempted and no files were rolled back.`,
+    process.platform === 'win32'
+      ? 'Inspect the clone (commands are quoted for PowerShell):'
+      : 'Inspect the clone:',
+    command('status', '--short', '--ignored'),
+    command('diff'),
+    command('diff', '--cached'),
+    originalHead
+      ? `To undo this run, first confirm HEAD is still ${originalHead.slice(0, 12)} (git log -1); the commands below do not undo a commit.`
+      : 'To undo this run:',
+    ...(committed.length
+      ? [literal(['restore', '--staged', '--worktree'], committed)]
+      : []),
+    ...(added.length
+      ? [
+          literal(
+            ['rm', '-r', '--quiet', '--cached', '--ignore-unmatch'],
+            added,
+          ),
+        ]
+      : []),
+    'Then preview and delete the untracked files the copy created:',
+    literal(['clean', '-n', '-d'], destinations),
+    literal(['clean', '-f', '-d'], destinations),
+    "Copied files that match the clone's ignore rules can remain; they do not block the next run. Fix the reported error, then retry.",
+  ].join('\n')
+}
+
+/** Registers or backs up the selected sources for the CLI, publishing only a verified commit of exact selected content.
+ * @param options - Explicit destination overrides registration; no sources registers only.
  * @param signal - Cancellation shared with all filesystem and child-process work.
  * @returns A concise, truthful operation result for CLI output.
- * @example await backup({ sources: ["foo.md"], config }, signal)
+ * @example await backup({ sources: ["foo.md", "notes"], config }, signal)
  */
 export async function backup(
   options: { sources: string[]; directory?: string; config?: BackupConfig },
@@ -123,17 +167,16 @@ export async function backup(
   const repository = await readRepository(directory, signal)
   const release = await acquireLock(repository)
   let phase = 'validation'
-  const addedRead = new Set<string>()
-  let journaledFiles: ReadonlyMap<string, Entry> | undefined
-  let affectedPath = ''
+  let destinations: string[] = []
+  let committedDestinations: ReadonlySet<string> = new Set()
+  let originalHead: string | undefined
   let failure: Error | undefined
   try {
     let config = options.directory ? undefined : options.config
     if (!config) {
       const branch = await currentBranch(repository, signal)
-      const identity = await verifyGitHub(repository, signal)
-      if (options.sources.length) await recoverPendingModes(repository, signal)
       await assertClean(repository, signal)
+      const identity = await verifyGitHub(repository, signal)
       config = {
         version: CONFIG_VERSION,
         directory: repository.directory,
@@ -146,12 +189,7 @@ export async function backup(
         throw new Error(
           'The registered local path changed. Register the intended clone again.',
         )
-      await validateRegistration(
-        repository,
-        config,
-        signal,
-        options.sources.length > 0,
-      )
+      await validateRegistration(repository, config, signal)
     }
     if (options.sources.length === 0)
       return `Registered ${config.githubRepository} (${config.branch}) at ${JSON.stringify(config.directory)}.`
@@ -160,24 +198,15 @@ export async function backup(
     phase = 'synchronization'
     const remoteCommit = await synchronize(repository, config, signal)
     await validateRegistration(repository, config, signal)
-    const originalHead = await headCommit(repository, signal)
+    originalHead = await headCommit(repository, signal)
     phase = 'preflight'
-    const readErrors: Error[] = []
+    // Every operand is scanned before anything is written: a missing or unreadable one must never cause a deletion.
     const sources: Source[] = []
-    const names: string[] = []
     for (const input of options.sources) {
-      const { path, name } = resolveBackupPath(input)
-      names.push(name)
-      let source: Source
-      try {
-        source = await scanSource(path, repository, signal, name, readErrors)
-      } catch (error) {
-        // cp continues with other operands after an ordinary source lookup failure.
-        if (!isSourceReadError(error)) throw error
-        readErrors.push(error)
-        continue
-      }
+      const source = await scanSource(input, repository, signal)
       sources.push(source)
+      // Record IDs proven by this scan even if a later check fails, so the retry rereads only changed entries.
+      // The manifest only saves rereads: a failed write costs the next run a full rehash, never this backup.
       await writeManifest(source, repository).catch((error: unknown) => {
         const detail = error instanceof Error ? error.message : String(error)
         console.warn(
@@ -185,8 +214,23 @@ export async function backup(
         )
       })
     }
+    const plan = await validateDestination(sources, repository, signal)
+    const names = sources.map(({ name }) => name)
     const label = names.join(', ')
-    affectedPath = repository.directory
+    if (originalHead) {
+      const committed = new Set<string>()
+      await git(
+        repository.directory,
+        ['ls-tree', '-z', '--name-only', originalHead, '--', ...names],
+        signal,
+        {
+          consume: async (output) => {
+            for await (const name of readNulRecords(output)) committed.add(name)
+          },
+        },
+      )
+      committedDestinations = committed
+    }
     if ((await headCommit(repository, signal)) !== originalHead)
       throw new Error(
         'HEAD changed during preflight. Retry when other Git operations have finished.',
@@ -194,15 +238,10 @@ export async function backup(
     await assertClean(repository, signal)
 
     phase = 'copying'
-    const files = await copySources(
-      sources,
-      repository,
-      signal,
-      readErrors,
-      addedRead,
-    )
+    destinations = names
+    await copySources(plan, repository, signal)
     phase = 'staging'
-    const changed = await stageSource(files, repository, signal)
+    const changed = await stageSource(plan, repository, signal)
     if (
       (await headCommit(repository, signal)) !== originalHead ||
       (await currentBranch(repository, signal)) !== config.branch
@@ -214,13 +253,12 @@ export async function backup(
     const expectedTree = gitLine(
       (await git(repository.directory, ['write-tree'], signal)).stdout,
     )
-    await savePendingModes(repository, addedRead, files)
-    journaledFiles = files
     let commit = originalHead
     if (changed) {
       phase = 'committing'
       await git(
         repository.directory,
+        // Many operands make a subject longer than a command line may be.
         ['commit', '--quiet', '-F', '-'],
         signal,
         { input: [`chore(backup): update ${label}\n`] },
@@ -251,10 +289,6 @@ export async function backup(
     await validateRegistration(repository, config, signal)
     if ((await headCommit(repository, signal)) !== commit)
       throw new Error('HEAD changed before push. Inspect the branch and retry.')
-    if (addedRead.size) {
-      await restoreCopiedModes(repository, addedRead, files, signal)
-      await clearPendingModes(repository)
-    }
     if (!commit || commit === remoteCommit)
       return `Unchanged: ${JSON.stringify(label)}. Remote is up to date.`
     phase = 'pushing'
@@ -274,11 +308,20 @@ export async function backup(
       ],
       signal,
     )
-    return `Backed up ${JSON.stringify(label)} to ${config.githubRepository} (${config.branch}, ${commit.slice(0, 12)}). All pending branch commits were pushed.`
+    const removedCount = plan.removals.size
+    const replacedCount = plan.replacements.size
+    const removed =
+      (removedCount
+        ? ` Removed ${removedCount} ${removedCount === 1 ? 'path' : 'paths'} missing from the source.`
+        : '') +
+      (replacedCount
+        ? ` Replaced ${replacedCount} ${replacedCount === 1 ? 'entry' : 'entries'} whose type changed in the source.`
+        : '')
+    return `Backed up ${JSON.stringify(label)} to ${config.githubRepository} (${config.branch}, ${commit.slice(0, 12)}).${removed} All pending branch commits were pushed.`
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error)
     const recovery = ['copying', 'staging', 'committing'].includes(phase)
-      ? `\nAffected destination: ${JSON.stringify(affectedPath)}. No push was attempted. Run git status --short --ignored in ${JSON.stringify(repository.directory)} and inspect the selected destinations directly. Review git diff and git diff --cached, then repair or commit the changes manually. Fix the reported error before retrying. If a source is missing, restore it or omit that operand. No files were rolled back.`
+      ? `\n${recoverySteps(repository, destinations, committedDestinations, originalHead)}`
       : ['push validation', 'pushing'].includes(phase)
         ? `\nLocal commits are retained in ${JSON.stringify(repository.directory)}. Push completion is unconfirmed. Fix the reported issue and rerun the same command; it fetches first and pushes all remaining commits without duplicating the backup commit.`
         : ''
@@ -287,22 +330,13 @@ export async function backup(
     })
     throw failure
   } finally {
-    // Attempt both cleanups and retain the original phase and recovery instructions.
-    for (const [label, cleanup] of [
-      [
-        'Copy permission cleanup',
-        () => restoreCopiedModes(repository, addedRead, journaledFiles),
-      ],
-      ['Lock cleanup', release],
-    ] as const) {
-      try {
-        await cleanup()
-      } catch (error) {
-        const detail = error instanceof Error ? error.message : String(error)
-        if (failure) failure.message += `\n${label} failed: ${detail}`
-        else failure = new Error(`${label} failed: ${detail}`, { cause: error })
-      }
+    try {
+      await release()
+    } catch (error) {
+      // Preserve phase/recovery details on failure; a cleanup-only failure still makes a successful run fail.
+      if (!failure) throw error
+      const detail = error instanceof Error ? error.message : String(error)
+      failure.message += `\nLock cleanup failed: ${detail}`
     }
-    if (failure) throw failure
   }
 }
