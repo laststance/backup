@@ -5,23 +5,24 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createWorld, nodePath, projectRoot, put, useFixtures } from './helpers'
 import { runCommand } from '../src/utils/run-command'
 import { readNulRecords } from '../src/utils/read-nul-records'
+import { maybeLstat } from '../src/utils/maybe-lstat'
 
 useFixtures()
 
 test.each([
-  ['file', 'directory'],
-  ['file', 'symlink'],
-  ['directory', 'file'],
-  ['directory', 'symlink'],
-  ['symlink', 'file'],
-  ['symlink', 'directory'],
+  ['file', 'directory', '100644 notes/a.md\n100644 notes/z\n'],
+  ['file', 'symlink', '100644 notes/a.md\n100644 notes/z\n'],
+  ['directory', 'file', '100644 notes/a.md\n100644 notes/z/file.md\n'],
+  ['directory', 'symlink', '100644 notes/a.md\n100644 notes/z/file.md\n'],
+  ['symlink', 'file', '100644 notes/a.md\n120000 notes/z\n'],
+  ['symlink', 'directory', '100644 notes/a.md\n120000 notes/z\n'],
 ])(
-  'rejects source %s over destination %s before changing any sibling',
-  async (sourceKind, destinationKind) => {
+  'publishes the source %s where the clone tracked a %s',
+  async (sourceKind, destinationKind, expectedTree) => {
     // Arrange
     const world = await createWorld()
-    await put(join(world.repo, 'notes', 'a.md'), 'preserved\n')
-    await put(join(world.source, 'notes', 'a.md'), 'must not overwrite\n')
+    await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+    await put(join(world.source, 'notes', 'a.md'), 'current\n')
     for (const [root, kind] of [
       [world.source, sourceKind],
       [world.repo, destinationKind],
@@ -34,16 +35,161 @@ test.each([
     }
     await world.commit()
 
-    // Act / Assert
-    await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
-      'entry type conflicts',
-    )
-    expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
-      'preserved\n',
-    )
+    // Act
+    await world.cli(['--repo', world.repo, 'notes'])
+
+    // Assert
+    const tree = (await world.git(['ls-tree', '-r', 'main'], world.remote))
+      .stdout
+    expect(tree.replaceAll(/ blob [0-9a-f]+\t/g, ' ')).toBe(expectedTree)
+    expect(
+      (await world.git(['show', 'main:notes/a.md'], world.remote)).stdout,
+    ).toBe('current\n')
     expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
   },
 )
+
+test('replaces a tracked directory with the source file selected by a file operand', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, 'thing', 'a.md'), 'old a\n')
+  await put(join(world.repo, 'thing', 'deep', 'b.md'), 'old b\n')
+  await put(join(world.repo, 'other.md'), 'unselected\n')
+  await world.commit()
+  await put(join(world.source, 'thing'), 'now a file\n')
+
+  // Act
+  const result = await world.cli(['--repo', world.repo, 'thing'])
+
+  // Assert
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('other.md\nthing\n')
+  expect((await world.git(['show', 'main:thing'], world.remote)).stdout).toBe(
+    'now a file\n',
+  )
+  expect(result.stdout).toContain('Removed 2 paths missing from the source.')
+})
+
+test('replaces a destination symlink with the source directory without writing through the link', async () => {
+  // Arrange
+  const world = await createWorld()
+  await mkdir(join(world.root, 'outside'))
+  await mkdir(join(world.repo, 'notes'))
+  await symlink(
+    join(world.root, 'outside'),
+    join(world.repo, 'notes', 'z'),
+    'dir',
+  )
+  await world.commit()
+  await put(join(world.source, 'notes', 'z', 'file.md'), 'inside the clone\n')
+
+  // Act
+  await world.cli(['--repo', world.repo, 'notes'])
+
+  // Assert
+  expect(
+    await lstat(join(world.root, 'outside', 'file.md')).catch(() => undefined),
+  ).toBeUndefined()
+  expect(
+    await readFile(join(world.repo, 'notes', 'z', 'file.md'), 'utf8'),
+  ).toBe('inside the clone\n')
+})
+
+test('stops without deleting anything when a directory to replace holds an ignored file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, '.gitignore'), '*.tmp\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+  await put(join(world.repo, 'notes', 'z', 'file.md'), 'tracked\n')
+  await world.commit()
+  await put(join(world.repo, 'notes', 'z', 'cache.tmp'), 'only copy\n')
+  await put(join(world.source, 'notes', 'a.md'), 'current\n')
+  await put(join(world.source, 'notes', 'z'), 'now a file\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+    'Git does not track "notes/z/cache.tmp"',
+  )
+  expect(
+    await readFile(join(world.repo, 'notes', 'z', 'cache.tmp'), 'utf8'),
+  ).toBe('only copy\n')
+  expect(
+    await readFile(join(world.repo, 'notes', 'z', 'file.md'), 'utf8'),
+  ).toBe('tracked\n')
+  expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
+    'older\n',
+  )
+  expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+})
+
+test('keeps a nested repository when the source has a file at its ignored directory', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, '.gitignore'), '/notes/z/\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+  await world.commit()
+  await mkdir(join(world.repo, 'notes', 'z'))
+  await world.git(['init', '-b', 'main'], join(world.repo, 'notes', 'z'))
+  await put(join(world.source, 'notes', 'z'), 'now a file\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+    'Cannot replace "notes/z"',
+  )
+  expect(
+    (await lstat(join(world.repo, 'notes', 'z', '.git'))).isDirectory(),
+  ).toBe(true)
+})
+
+test('stops when the source has a directory where the clone keeps an ignored untracked file', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.repo, '.gitignore'), 'build\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
+  await world.commit()
+  await put(join(world.repo, 'notes', 'build'), 'local artifact\n')
+  await put(join(world.source, 'notes', 'build', 'out.md'), 'directory\n')
+
+  // Act / Assert
+  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
+    'Git does not track "notes/build"',
+  )
+  expect(await readFile(join(world.repo, 'notes', 'build'), 'utf8')).toBe(
+    'local artifact\n',
+  )
+})
+
+test.skipIf(process.platform === 'win32')(
+  'records a file as non-executable when only group and others may execute it',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.source, 'tool.sh'), '#!/bin/sh\n')
+    await chmod(join(world.source, 'tool.sh'), 0o674)
+
+    // Act
+    await world.cli(['--repo', world.repo, 'tool.sh'])
+
+    // Assert
+    expect(
+      (await world.git(['ls-tree', 'main', 'tool.sh'], world.remote)).stdout,
+    ).toStartWith('100644 blob ')
+  },
+)
+
+test('treats a path below a regular file as absent instead of failing', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'plain.md'), 'file\n')
+
+  // Act
+  const stats = await maybeLstat(join(world.source, 'plain.md', 'child'))
+
+  // Assert
+  expect(stats).toBeUndefined()
+})
 
 test.skipIf(process.platform === 'win32')(
   'reports partial copy failure and succeeds after deliberate repair',
@@ -103,9 +249,7 @@ test.skipIf(process.platform === 'win32')(
       await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
         'Could not delete "notes/locked/b.md" from the clone',
       )
-      expect(await readFile(join(locked, 'b.md'), 'utf8')).toBe(
-        'undeletable\n',
-      )
+      expect(await readFile(join(locked, 'b.md'), 'utf8')).toBe('undeletable\n')
       expect(
         (await world.git(['rev-list', '--count', 'HEAD'])).stdout.trim(),
       ).toBe('1')
@@ -555,10 +699,14 @@ test.skipIf(process.platform === 'win32')(
       expect(await readFile(join(locked, 'keep.txt'), 'utf8')).toBe(
         'retained sibling\n',
       )
-      expect((await world.git(['diff', '--cached', '--name-only'])).stdout).toBe('')
+      expect(
+        (await world.git(['diff', '--cached', '--name-only'])).stdout,
+      ).toBe('')
       expect(
         (
-          await world.git(['show-ref'], world.remote).catch(() => ({ stdout: '' }))
+          await world
+            .git(['show-ref'], world.remote)
+            .catch(() => ({ stdout: '' }))
         ).stdout,
       ).toBe('')
     } finally {

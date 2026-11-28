@@ -13,6 +13,7 @@ import {
   readlink,
   realpath,
   rename,
+  rmdir,
   symlink,
   unlink,
   utimes,
@@ -34,7 +35,10 @@ import { readNulRecords } from './utils/read-nul-records'
 import { metadataAlias } from './utils/metadata-alias'
 import { parseStageRecord } from './utils/parse-stage-record'
 import type { StageRecord } from './utils/parse-stage-record'
-import { resolveBackupPath } from './utils/resolve-backup-path'
+import {
+  resolveBackupPath,
+  resolveSourcePath,
+} from './utils/resolve-backup-path'
 
 export type Entry = {
   kind: 'directory' | 'file' | 'symlink'
@@ -56,11 +60,23 @@ export type Source = {
 
 const planned: unique symbol = Symbol('Plan')
 
-/** A checked destination that only {@link validateDestination} can create and only {@link stageSource} applies. */
+/** What removing one destination entry of the wrong type deletes; every file in it is tracked, so Git can restore it. */
+export type Replacement = {
+  /** Tracked files and symlinks to unlink. */
+  readonly files: readonly string[]
+  /** Directories to remove once empty, parents before children. */
+  readonly directories: readonly string[]
+}
+
+/** The checked destinations of one run, which only {@link validateDestination} can create and {@link copySources} and {@link stageSource} apply. */
 export type Plan = {
-  readonly source: Source
-  /** Index spellings of tracked blobs and symlinks under a directory selection that the scan no longer contains. */
+  readonly sources: readonly Source[]
+  /** Index spellings of tracked blobs and symlinks under a directory selection that the scan no longer contains. Deleted after the copy. */
   readonly removals: ReadonlySet<string>
+  /** Destination entries whose type differs from the source, keyed by path. Deleted before the copy. */
+  readonly replacements: ReadonlyMap<string, Replacement>
+  /** Index spellings at or below a replaced entry. They leave the index without a filesystem lookup, because their parent may now be a link. */
+  readonly replacedIndexPaths: ReadonlySet<string>
   readonly [planned]: true
 }
 
@@ -185,7 +201,11 @@ export async function scanSource(
       )
   )
     throw new Error(`Invalid destination path: ${JSON.stringify(name)}`)
-  const path = join(await realpath(dirname(resolved)), basename(resolved))
+  // A fresh operand is resolved as the OS would; '..' after a link can leave the lexical location.
+  const path =
+    destinationName === undefined
+      ? await resolveSourcePath(input)
+      : join(await realpath(dirname(resolved)), basename(resolved))
   if (
     isWithin(repository.directory, path) ||
     isWithin(path, repository.directory) ||
@@ -302,17 +322,113 @@ async function checkDestinationDirectory(
   return true
 }
 
-/** Validates the whole destination after fetch and before {@link copySource}, preventing partial conflict writes.
- * A directory selection also collects the tracked paths below it that the scan no longer contains.
- * @param source - Complete source manifest.
+/** Rejects operands that would write or delete the same destination, before {@link validateDestination} plans anything.
+ * @param sources - Every scanned operand of this run.
+ * @param canonicalKey - Name folding of the clone volume.
+ * @throws When two operands select one source, or one destination equals or contains another.
+ * @example assertDisjointSources([cooking, recipesInsideCooking], (path) => path) // throws
+ */
+function assertDisjointSources(
+  sources: readonly Source[],
+  canonicalKey: (path: string) => string,
+): void {
+  // Volumes can store composed and decomposed names as one entry even when they keep ASCII case apart.
+  const foldings = [canonicalKey, (path: string) => path.normalize('NFC')]
+  for (const [index, first] of sources.entries())
+    for (const second of sources.slice(index + 1)) {
+      if (first.path === second.path)
+        throw new Error(
+          `Two operands select the same source: ${JSON.stringify(first.path)}. Pass it once. No files were copied.`,
+        )
+      for (const fold of foldings) {
+        const [firstName, secondName] = [fold(first.name), fold(second.name)]
+        if (
+          firstName === secondName ||
+          firstName.startsWith(`${secondName}/`) ||
+          secondName.startsWith(`${firstName}/`)
+        )
+          throw new Error(
+            `Operands overlap in the backup: ${JSON.stringify(first.name)} and ${JSON.stringify(second.name)}. Pass the containing path once. No files were copied.`,
+          )
+      }
+    }
+}
+
+/** Words the stop for {@link validateDestination} when a type replacement would delete something Git cannot restore.
+ * @param path - Destination entry the source replaces with another type.
+ * @param untracked - First entry there that Git does not track.
+ * @returns The error text.
+ * @example untrackedReplacementMessage('notes', 'notes/cache.tmp')
+ */
+function untrackedReplacementMessage(path: string, untracked: string): string {
+  return `Cannot replace ${JSON.stringify(path)} with the source's entry of another type: Git does not track ${JSON.stringify(untracked)}, so it could not be restored. Move it out of the clone and retry. No files were copied.`
+}
+
+/** Lists what removing a destination directory deletes, for {@link validateDestination}, and refuses anything Git could not restore.
+ * @param path - Repository-relative directory the source replaces with a file or symlink.
+ * @param repository - Destination clone.
+ * @param isTracked - Whether Git tracks a repository-relative path.
+ * @param signal - CLI cancellation signal.
+ * @returns Tracked files and symlinks to unlink, and directories to remove, parents before children.
+ * @throws When the directory holds an untracked entry or crosses onto another filesystem.
+ * @example await listReplacedDirectory('notes', repository, (path) => tracked.has(path), signal)
+ */
+async function listReplacedDirectory(
+  path: string,
+  repository: Repository,
+  isTracked: (path: string) => boolean,
+  signal: AbortSignal,
+): Promise<Replacement> {
+  const files: string[] = []
+  const directories: string[] = []
+  const device = (
+    await lstat(join(repository.directory, ...path.split('/')), {
+      bigint: true,
+    })
+  ).dev
+  const visit = async (directory: string): Promise<void> => {
+    signal.throwIfAborted()
+    directories.push(directory)
+    const absoluteDirectory = join(
+      repository.directory,
+      ...directory.split('/'),
+    )
+    for (const childBytes of await readdir(absoluteDirectory, {
+      encoding: 'buffer',
+    })) {
+      const child = `${directory}/${new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(childBytes)}`
+      const stats = await lstat(
+        join(repository.directory, ...child.split('/')),
+        { bigint: true },
+      )
+      // A mounted filesystem holds content that no commit of this clone contains.
+      if (stats.dev !== device)
+        throw new Error(untrackedReplacementMessage(path, child))
+      if (stats.isDirectory()) {
+        await visit(child)
+        continue
+      }
+      // Ignored files, nested repositories and bare repositories all appear as untracked entries.
+      if (!isTracked(child))
+        throw new Error(untrackedReplacementMessage(path, child))
+      files.push(child)
+    }
+  }
+  await visit(path)
+  return { files, directories }
+}
+
+/** Validates every operand's destination after fetch and before {@link copySources}, so a conflict stops the run with the clone unchanged.
+ * A destination entry whose type differs from the source is planned for replacement; a directory selection also collects the tracked paths below it that the scan no longer contains.
+ * @param sources - Complete source manifests of all operands.
  * @param repository - Locked destination working tree.
  * @param signal - CLI cancellation signal.
- * @returns The {@link Plan} for {@link stageSource}, once all selected paths, their parents, and every removal are safe.
- * @throws On any conflict, including a removal that is a submodule, unmerged, or hidden by skip-worktree or assume-unchanged.
- * @example const plan = await validateDestination(source, repository, signal)
+ * @returns The {@link Plan} for {@link copySources} and {@link stageSource}, once all selected paths, their parents, every removal and every replacement are safe.
+ * @throws On overlapping operands, a parent that is not a directory, a submodule, an unmerged or hidden path, or a replacement that would delete untracked content.
+ * @example const plan = await validateDestination([source], repository, signal)
  */
 export async function validateDestination(
-  source: Source,
+  sources: readonly Source[],
   repository: Repository,
   signal: AbortSignal,
 ): Promise<Plan> {
@@ -325,74 +441,133 @@ export async function validateDestination(
     upperMetadata?.dev === lowerMetadata.dev
   const canonicalKey = (path: string) =>
     caseInsensitive ? path.normalize('NFC').toLowerCase() : path
+  assertDisjointSources(sources, canonicalKey)
   const selected = new Map<string, string>()
-  const required = new Map<string, { path: string; kind: Entry['kind'] }>()
-  const paths = [
-    ...destinationAncestors(source.name).map(
-      (path) => [path, { kind: 'directory' as const }] as const,
-    ),
-    ...source.entries,
-  ]
-  for (const [path, entry] of paths) {
-    signal.throwIfAborted()
-    const key = canonicalKey(path)
-    const collision = required.get(key)
-    if (collision && collision.path !== path)
-      throw new Error(
-        `Source paths collide on this filesystem: ${JSON.stringify(collision.path)}, ${JSON.stringify(path)}`,
-      )
-    required.set(key, { path, kind: entry.kind })
-    if (source.entries.has(path)) selected.set(key, path)
-    // Parent directories are checked before descendants, so lstat never traverses an unchecked ancestor.
-    if (entry.kind === 'directory') {
-      await checkDestinationDirectory(path, repository)
-      continue
-    }
-    const destination = join(repository.directory, ...path.split('/'))
-    const stats = await maybeLstat(destination)
-    if (!stats) continue
-    if (entry.kind === 'symlink' ? !stats.isSymbolicLink() : !stats.isFile())
-      throw new Error(
-        `Destination entry type conflicts: ${JSON.stringify(path)}. No files were copied.`,
-      )
-    // Selected leaf symlinks remain valid; copying preserves the link itself.
-    if (!stats.isSymbolicLink()) {
-      const canonical = await realpath(destination)
-      if (
-        !isWithin(repository.directory, canonical) ||
-        [repository.gitDirectory, repository.commonDirectory].some((metadata) =>
-          isWithin(metadata, canonical),
-        )
-      )
+  const required = new Map<
+    string,
+    { path: string; kind: Entry['kind']; isSelected: boolean }
+  >()
+  // Worktree entries whose type differs from the source, keyed by destination path; nothing below one is inspected.
+  const replacedKinds = new Map<string, 'directory' | 'entry'>()
+  for (const source of sources) {
+    const paths = [
+      ...destinationAncestors(source.name).map(
+        (path) => [path, { kind: 'directory' as const }] as const,
+      ),
+      ...source.entries,
+    ]
+    for (const [path, entry] of paths) {
+      signal.throwIfAborted()
+      const key = canonicalKey(path)
+      const collision = required.get(key)
+      if (collision && collision.path !== path)
         throw new Error(
-          `Destination aliases protected metadata or escapes the repository: ${JSON.stringify(path)}`,
+          `Source paths collide on this filesystem: ${JSON.stringify(collision.path)}, ${JSON.stringify(path)}`,
         )
+      const isSelected = source.entries.has(path)
+      required.set(key, { path, kind: entry.kind, isSelected })
+      if (isSelected) selected.set(key, path)
+      // The copy recreates everything below a replaced entry, so there is nothing to compare there.
+      if (
+        replacedKinds.size &&
+        destinationAncestors(path).some((ancestor) =>
+          replacedKinds.has(ancestor),
+        )
+      )
+        continue
+      // Parent directories are checked before descendants, so lstat never traverses an unchecked ancestor.
+      if (!isSelected) {
+        await checkDestinationDirectory(path, repository)
+        continue
+      }
+      const destination = join(repository.directory, ...path.split('/'))
+      const stats = await maybeLstat(destination)
+      if (!stats) continue
+      const existingKind = stats.isDirectory()
+        ? 'directory'
+        : stats.isSymbolicLink()
+          ? 'symlink'
+          : stats.isFile()
+            ? 'file'
+            : undefined
+      if (!existingKind)
+        throw new Error(
+          `Unsupported destination entry: ${JSON.stringify(path)}. No files were copied.`,
+        )
+      // The source alone decides the type; the existing entry is replaced without being followed.
+      if (existingKind !== entry.kind) {
+        replacedKinds.set(
+          path,
+          existingKind === 'directory' ? 'directory' : 'entry',
+        )
+        continue
+      }
+      if (entry.kind === 'directory') {
+        await checkDestinationDirectory(path, repository)
+        continue
+      }
+      // Selected leaf symlinks remain valid; copying preserves the link itself.
+      if (entry.kind === 'file') {
+        const canonical = await realpath(destination)
+        if (
+          !isWithin(repository.directory, canonical) ||
+          [repository.gitDirectory, repository.commonDirectory].some(
+            (metadata) => isWithin(metadata, canonical),
+          )
+        )
+          throw new Error(
+            `Destination aliases protected metadata or escapes the repository: ${JSON.stringify(path)}`,
+          )
+      }
     }
   }
-  const selectsDirectory =
-    source.entries.get(source.name)?.kind === 'directory'
+  const directoryRoots = sources
+    .filter((source) => source.entries.get(source.name)?.kind === 'directory')
+    .map((source) => source.name)
   const removals = new Set<string>()
+  const replacedIndexPaths = new Set<string>()
+  const trackedReplacedKeys = new Set<string>()
   await git(repository.directory, ['ls-files', '--stage', '-z'], signal, {
     consume: async (output) => {
       for await (const record of readNulRecords(output)) {
         const { mode, stage, path } = parseStageRecord(record)
+        let isReplaced = false
         // Every tracked prefix participates, including parents of unrelated tracked siblings.
         for (const prefix of [...destinationAncestors(path), path]) {
           const target = required.get(canonicalKey(prefix))
           if (!target) continue
-          if (
-            target.path !== prefix ||
-            (prefix !== path && target.kind !== 'directory') ||
-            (prefix === path &&
-              (mode === '160000' || target.kind === 'directory'))
-          )
+          if (target.path !== prefix)
             throw new Error(
               `Tracked path collision or submodule: ${JSON.stringify(path)}`,
             )
+          if (prefix !== path && target.kind === 'directory') continue
+          // A submodule holds a repository this clone's commits cannot restore. An unselected parent must stay a directory.
+          if (mode === '160000' || !target.isSelected)
+            throw new Error(
+              `Tracked path collision or submodule: ${JSON.stringify(path)}`,
+            )
+          // A tracked file or symlink at the source's own path is rewritten in place by the copy.
+          if (prefix === path && target.kind !== 'directory') {
+            trackedReplacedKeys.add(canonicalKey(path))
+            continue
+          }
+          // The tracked path is, or lies below, an entry the source replaces with another type.
+          isReplaced = true
+          break
+        }
+        if (isReplaced) {
+          if (stage !== '0')
+            throw new Error(
+              `Tracked path has an unresolved merge conflict: ${JSON.stringify(path)}. Resolve it and retry.`,
+            )
+          replacedIndexPaths.add(path)
+          trackedReplacedKeys.add(canonicalKey(path))
+          continue
         }
         if (
-          !selectsDirectory ||
-          !withinDestinationRoot(source, path) ||
+          !directoryRoots.some(
+            (root) => path === root || path.startsWith(`${root}/`),
+          ) ||
           selected.has(canonicalKey(path)) ||
           path.split('/').some(isScanExcluded)
         )
@@ -415,7 +590,9 @@ export async function validateDestination(
         const path = record.slice(2)
         // git rm discards a hidden assume-unchanged edit that assertClean cannot see.
         if (
-          (selected.has(canonicalKey(path)) || removals.has(path)) &&
+          (selected.has(canonicalKey(path)) ||
+            removals.has(path) ||
+            replacedIndexPaths.has(path)) &&
           (record[0] === 'S' || record[0] !== record[0]?.toUpperCase())
         )
           throw new Error(
@@ -424,7 +601,30 @@ export async function validateDestination(
       }
     },
   })
-  return { source, removals, [planned]: true }
+  const replacements = new Map<string, Replacement>()
+  for (const [path, kind] of replacedKinds) {
+    signal.throwIfAborted()
+    replacements.set(
+      path,
+      kind === 'directory'
+        ? await listReplacedDirectory(
+            path,
+            repository,
+            (candidate) => trackedReplacedKeys.has(canonicalKey(candidate)),
+            signal,
+          )
+        : { files: [path], directories: [] },
+    )
+    if (kind === 'entry' && !trackedReplacedKeys.has(canonicalKey(path)))
+      throw new Error(untrackedReplacementMessage(path, path))
+  }
+  return {
+    sources,
+    removals,
+    replacements,
+    replacedIndexPaths,
+    [planned]: true,
+  }
 }
 
 /** Creates and rechecks each destination parent for {@link copySource} without traversing symlinks.
@@ -473,28 +673,31 @@ async function assertCloneRoot(
     )
 }
 
-/** Reads the index entries under the selected root so {@link copySource} and {@link stageSource} leave already-backed-up files untouched.
- * @param source - Manifest whose destination root limits the listing.
+/** Reads the index entries under the selected roots so {@link copySource} and {@link stageSource} leave already-backed-up files untouched.
+ * @param sources - Manifests whose destination roots limit the listing.
  * @param repository - Clean, locked destination clone.
  * @param signal - CLI cancellation signal.
  * @returns Unconflicted (stage 0) index records of selected paths, keyed by path.
- * @example (await readIndexedBlobs(source, repository, signal)).get('notes/a.md') // => { mode: '100644', oid: '...', stage: '0', path: 'notes/a.md' }
+ * @example (await readIndexedBlobs([source], repository, signal)).get('notes/a.md') // => { mode: '100644', oid: '...', stage: '0', path: 'notes/a.md' }
  */
 async function readIndexedBlobs(
-  source: Source,
+  sources: readonly Source[],
   repository: Repository,
   signal: AbortSignal,
 ): Promise<Map<string, StageRecord>> {
   const indexedBlobs = new Map<string, StageRecord>()
   await git(
     repository.directory,
-    ['ls-files', '--stage', '-z', '--', source.name],
+    ['ls-files', '--stage', '-z', '--', ...sources.map(({ name }) => name)],
     signal,
     {
       consume: async (output) => {
         for await (const record of readNulRecords(output)) {
           const indexed = parseStageRecord(record)
-          if (indexed.stage === '0' && source.entries.has(indexed.path))
+          if (
+            indexed.stage === '0' &&
+            sources.some((source) => source.entries.has(indexed.path))
+          )
             indexedBlobs.set(indexed.path, indexed)
         }
       },
@@ -518,7 +721,7 @@ export async function copySource(
 ): Promise<void> {
   // Read the index only from the validated clone, never from a directory substituted at its path.
   await assertCloneRoot(source.name, repository)
-  const indexedBlobs = await readIndexedBlobs(source, repository, signal)
+  const indexedBlobs = await readIndexedBlobs([source], repository, signal)
   for (const [path, entry] of source.entries) {
     signal.throwIfAborted()
     // Manifest destinations are not source paths: only the suffix below the selected root belongs to the origin.
@@ -576,8 +779,7 @@ export async function copySource(
       })
       // Git for Windows matches index stat at second granularity, so a same-second rewrite with the same size and creation time looks unchanged and `git add` keeps the stale blob.
       const bumped = new Date(Date.now() + 2_000)
-      if (entry.kind === 'symlink')
-        await lutimes(destination, bumped, bumped)
+      if (entry.kind === 'symlink') await lutimes(destination, bumped, bumped)
       else await utimes(destination, bumped, bumped)
       const copied = await readEntry(
         destination,
@@ -619,25 +821,72 @@ export async function copySource(
   }
 }
 
+/** Deletes the entries a {@link Plan} replaces with another type, then copies every operand, for {@link backup}.
+ * Runs only after all preflight checks passed, so the first deletion is never followed by a preflight stop.
+ * @param plan - Checked destinations from {@link validateDestination}.
+ * @param repository - Clean, locked repository.
+ * @param signal - CLI cancellation signal.
+ * @returns Resolves once every source is copied and still matches its manifest.
+ * @throws When a replaced entry changed after preflight, or any {@link copySource} check fails.
+ * @example await copySources(plan, repository, signal)
+ */
+export async function copySources(
+  plan: Plan,
+  repository: Repository,
+  signal: AbortSignal,
+): Promise<void> {
+  const changed = (path: string) =>
+    new Error(
+      `Destination entry changed before it could be replaced: ${JSON.stringify(path)}`,
+    )
+  for (const [path, replacement] of plan.replacements) {
+    signal.throwIfAborted()
+    await assertCloneRoot(path, repository)
+    for (const ancestor of destinationAncestors(path))
+      if (!(await checkDestinationDirectory(ancestor, repository)))
+        throw changed(path)
+    // lstat never follows a link, so a directory swapped for a link stops the removal.
+    for (const directory of replacement.directories)
+      if (
+        !(
+          await maybeLstat(join(repository.directory, ...directory.split('/')))
+        )?.isDirectory()
+      )
+        throw changed(directory)
+    for (const file of replacement.files) {
+      const absoluteFile = join(repository.directory, ...file.split('/'))
+      const stats = await maybeLstat(absoluteFile)
+      if (!stats || stats.isDirectory()) throw changed(file)
+      await unlink(absoluteFile)
+    }
+    // rmdir refuses a directory that gained an untracked entry after preflight.
+    for (const directory of replacement.directories.toReversed())
+      await rmdir(join(repository.directory, ...directory.split('/')))
+  }
+  for (const source of plan.sources)
+    await copySource(source, repository, signal)
+}
+
 /**
  * Volumes such as APFS store one entry for some distinct Unicode names. Deleting the old name would delete the file {@link copySource} just wrote under the source name.
  */
 async function classifyRemovals(
-  source: Source,
+  sources: readonly Source[],
   repository: Repository,
   removals: ReadonlySet<string>,
   signal: AbortSignal,
 ): Promise<{ unlink: string[]; indexOnly: string[]; keptPaths: string[] }> {
   const keptInodes = new Map<string, string>()
-  for (const [path, entry] of source.entries) {
-    if (entry.kind === 'directory') continue
-    signal.throwIfAborted()
-    const stats = await maybeLstat(
-      join(repository.directory, ...path.split('/')),
-    )
-    if (!stats) continue
-    keptInodes.set(`${stats.dev}:${stats.ino}`, path)
-  }
+  for (const source of sources)
+    for (const [path, entry] of source.entries) {
+      if (entry.kind === 'directory') continue
+      signal.throwIfAborted()
+      const stats = await maybeLstat(
+        join(repository.directory, ...path.split('/')),
+      )
+      if (!stats) continue
+      keptInodes.set(`${stats.dev}:${stats.ino}`, path)
+    }
   const unlink: string[] = []
   const indexOnly: string[] = []
   const keptPaths = new Set<string>()
@@ -746,7 +995,7 @@ async function pathsWithStatus(
 
 async function appendRevealedIgnoresToExclude(
   repository: Repository,
-  source: Source,
+  sources: readonly Source[],
   ignoredBeforeRemoval: ReadonlySet<string>,
   signal: AbortSignal,
 ): Promise<void> {
@@ -756,8 +1005,10 @@ async function appendRevealedIgnoresToExclude(
     .filter(
       (path) =>
         untracked.has(path) &&
-        !source.entries.has(path) &&
-        withinDestinationRoot(source, path),
+        sources.some(
+          (source) =>
+            !source.entries.has(path) && withinDestinationRoot(source, path),
+        ),
     )
     .sort()
   if (!revealed.length) return
@@ -788,9 +1039,9 @@ async function appendRevealedIgnoresToExclude(
   await appendFile(excludePath, `${prefix}${additions.join('\n')}\n`)
 }
 
-/** Deletes a {@link Plan}'s removals, streams exact selected paths into Git, and checks staged blob IDs/types for {@link backup} before commit.
+/** Deletes a {@link Plan}'s removals, drops the index records of replaced entries, streams exact selected paths of every operand into Git, and checks staged blob IDs/types for {@link backup} before commit.
  * Paths already staged with the expected blob ID and mode are not re-added, but every selected path is still verified.
- * @param plan - Original source byte/type manifest and the tracked paths it no longer contains, from {@link validateDestination}.
+ * @param plan - Original source byte/type manifests and the tracked paths they no longer contain, from {@link validateDestination}.
  * @param repository - Destination working tree after copying.
  * @param signal - CLI cancellation signal.
  * @returns Whether selected content or deletions differ from HEAD.
@@ -802,9 +1053,11 @@ export async function stageSource(
   repository: Repository,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const { source, removals } = plan
-  let ignoredBeforeRemoval = new Set<string>()
-  if (removals.size) {
+  const { sources, removals, replacedIndexPaths } = plan
+  const withinSelection = (path: string) =>
+    sources.some((source) => withinDestinationRoot(source, path))
+  const ignoredBeforeRemoval = new Set<string>()
+  if (removals.size || replacedIndexPaths.size) {
     const checked = new Set<string>()
     for (const path of removals)
       for (const ancestor of destinationAncestors(path)) {
@@ -814,9 +1067,9 @@ export async function stageSource(
         checked.add(ancestor)
       }
     for (const path of await pathsWithStatus(repository, signal, 'ignored'))
-      if (withinDestinationRoot(source, path)) ignoredBeforeRemoval.add(path)
+      if (withinSelection(path)) ignoredBeforeRemoval.add(path)
     const { unlink, indexOnly, keptPaths } = await classifyRemovals(
-      source,
+      sources,
       repository,
       removals,
       signal,
@@ -839,7 +1092,8 @@ export async function stageSource(
       })
     }
     await removePaths(unlink, false)
-    await removePaths(indexOnly, true)
+    // Replaced entries are already gone from disk; only their index records remain.
+    await removePaths([...indexOnly, ...replacedIndexPaths], true)
     // git rm exits 0 after a failed unlink once an earlier path was removed.
     for (const path of unlink)
       if (await maybeLstat(join(repository.directory, ...path.split('/'))))
@@ -853,10 +1107,12 @@ export async function stageSource(
         )
   }
   const files = new Map(
-    [...source.entries].filter(([, entry]) => entry.kind !== 'directory'),
+    sources
+      .flatMap((source) => [...source.entries])
+      .filter(([, entry]) => entry.kind !== 'directory'),
   )
   if (files.size) {
-    const indexedBlobs = await readIndexedBlobs(source, repository, signal)
+    const indexedBlobs = await readIndexedBlobs(sources, repository, signal)
     const fileMode = await git(
       repository.directory,
       ['config', '--bool', '--default', 'true', 'core.fileMode'],
@@ -902,10 +1158,7 @@ export async function stageSource(
         const { mode, oid, stage, path } = parseStageRecord(record)
         const entry = files.get(path)
         if (!entry) {
-          if (
-            withinDestinationRoot(source, path) &&
-            !path.split('/').some(isScanExcluded)
-          )
+          if (withinSelection(path) && !path.split('/').some(isScanExcluded))
             throw new Error(
               `Git still tracks a path the source no longer contains: ${JSON.stringify(path)}. Nothing was pushed.`,
             )
@@ -933,7 +1186,7 @@ export async function stageSource(
     {
       consume: async (output) => {
         for await (const path of readNulRecords(output)) {
-          if (removals.has(path)) deleted++
+          if (removals.has(path) || replacedIndexPaths.has(path)) deleted++
           else if (!files.has(path))
             throw new Error(
               `Unselected staged change detected: ${JSON.stringify(path)}. Nothing was pushed.`,
@@ -943,11 +1196,11 @@ export async function stageSource(
       },
     },
   )
-  if (deleted !== removals.size)
+  if (deleted !== removals.size + replacedIndexPaths.size)
     throw new Error('Git did not stage every deletion. Nothing was pushed.')
   await appendRevealedIgnoresToExclude(
     repository,
-    source,
+    sources,
     ignoredBeforeRemoval,
     signal,
   )

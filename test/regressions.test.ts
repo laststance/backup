@@ -31,7 +31,9 @@ test('preserves commit recovery instructions when lock cleanup also fails', asyn
   const result = world.cli(['--repo', world.repo, 'foo.md'])
   // Assert
   await expect(result).rejects.toThrow('Backup failed during committing')
-  await expect(result).rejects.toThrow('repair or commit the changes manually')
+  await expect(result).rejects.toThrow(
+    'No push was attempted and no files were rolled back',
+  )
   await expect(result).rejects.toThrow('Lock cleanup failed')
   expect(await readFile(join(world.repo, 'foo.md'), 'utf8')).toBe(
     'retained payload\n',

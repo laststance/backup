@@ -249,7 +249,7 @@ test('stops when an already backed-up file changes during copying', async () => 
   const repository = await readRepository(world.repo, signal)
   settleFixtureTimestamps()
   const source = await scanSource(file, repository, signal, 'notes/a.md')
-  await validateDestination(source, repository, signal)
+  await validateDestination([source], repository, signal)
   setSystemTime()
   await put(file, 'edited\n')
 

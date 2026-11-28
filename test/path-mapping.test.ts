@@ -1,5 +1,11 @@
 import { expect, test } from 'bun:test'
-import { resolveBackupPath } from '../src/utils/resolve-backup-path'
+import { mkdir, mkdtemp, realpath, rm, symlink } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, sep } from 'node:path'
+import {
+  resolveBackupPath,
+  resolveSourcePath,
+} from '../src/utils/resolve-backup-path'
 
 const windows = process.platform === 'win32'
 const home = windows ? 'C:\\Users\\example' : '/home/example'
@@ -153,6 +159,12 @@ test.skipIf(!windows)(
     expect(() =>
       resolveBackupPath('\\\\server\\share\\', { cwd, home }),
     ).toThrow('filesystem root')
+    expect(() => resolveBackupPath('//server/share/', { cwd, home })).toThrow(
+      'filesystem root',
+    )
+    expect(() => resolveBackupPath('//server/share', { cwd, home })).toThrow(
+      'filesystem root',
+    )
     expect(
       resolveBackupPath('\\Users\\example\\cooking\\too.txt', { cwd, home }),
     ).toEqual({
@@ -174,3 +186,50 @@ test.skipIf(windows)(
     })
   },
 )
+
+test('selects the directory the operating system reaches when a parent traversal follows a symlink', async () => {
+  // Arrange
+  const fixture = await realpath(
+    await mkdtemp(join(tmpdir(), 'backup-root-test-')),
+  )
+  try {
+    await mkdir(join(fixture, 'selected', 'child'), { recursive: true })
+    await mkdir(join(fixture, 'selected', 'choice'))
+    await mkdir(join(fixture, 'choice'))
+    await symlink(
+      join(fixture, 'selected', 'child'),
+      join(fixture, 'alias'),
+      'junction',
+    )
+    const operand = ['alias', '..', 'choice'].join(sep)
+
+    // Act
+    const mapped = resolveBackupPath(operand, { cwd: fixture, home })
+    const physical = await resolveSourcePath(operand, { cwd: fixture, home })
+
+    // Assert
+    expect(mapped.name).toBe('choice')
+    expect(physical).toBe(join(fixture, 'selected', 'choice'))
+  } finally {
+    await rm(fixture, { recursive: true, force: true })
+  }
+})
+
+test('keeps a selected leaf symlink as the source instead of its target', async () => {
+  // Arrange
+  const fixture = await realpath(
+    await mkdtemp(join(tmpdir(), 'backup-root-test-')),
+  )
+  try {
+    await mkdir(join(fixture, 'target'))
+    await symlink(join(fixture, 'target'), join(fixture, 'link'), 'junction')
+
+    // Act
+    const physical = await resolveSourcePath('link', { cwd: fixture, home })
+
+    // Assert
+    expect(physical).toBe(join(fixture, 'link'))
+  } finally {
+    await rm(fixture, { recursive: true, force: true })
+  }
+})

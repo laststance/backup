@@ -13,6 +13,7 @@ import {
 } from 'node:fs/promises'
 import { join } from 'node:path'
 import { version } from '../package.json'
+import { runCommand } from '../src/utils/run-command'
 import { createWorld, put, recover, useFixtures } from './helpers'
 
 useFixtures()
@@ -269,24 +270,288 @@ test('rejects a submodule inside the selected directory before copying', async (
   ).toBeUndefined()
 })
 
-test('rejects every selected write when a later destination entry has a different type', async () => {
+test('publishes the source directory where the clone tracked a file of the same name', async () => {
   // Arrange
   const world = await createWorld()
-  await put(join(world.repo, 'notes', 'a.md'), 'keep\n')
+  await put(join(world.repo, 'notes', 'a.md'), 'older\n')
   await put(join(world.repo, 'notes', 'z'), 'file\n')
   await world.commit()
-  await put(join(world.source, 'notes', 'a.md'), 'would overwrite\n')
+  await put(join(world.source, 'notes', 'a.md'), 'current\n')
   await put(join(world.source, 'notes', 'z', 'child.md'), 'directory\n')
 
-  // Act / Assert
-  await expect(world.cli(['--repo', world.repo, 'notes'])).rejects.toThrow(
-    'entry type conflicts',
-  )
+  // Act
+  await world.cli(['--repo', world.repo, 'notes'])
+
+  // Assert
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('notes/a.md\nnotes/z/child.md\n')
   expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
-    'keep\n',
+    'current\n',
   )
-  expect(await readFile(join(world.repo, 'notes', 'z'), 'utf8')).toBe('file\n')
 })
+
+test('backs up two sources in one commit', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'a.md'), 'note\n')
+  await put(join(world.source, 'cooking', 'too.txt'), 'recipe\n')
+  await put(join(world.source, 'cooking', 'other.txt'), 'not selected\n')
+
+  // Act
+  const result = await world.cli([
+    '--repo',
+    world.repo,
+    'notes',
+    'cooking/too.txt',
+  ])
+
+  // Assert
+  expect(
+    (await world.git(['log', '--format=%s', 'main'], world.remote)).stdout,
+  ).toBe('chore(backup): update notes, cooking/too.txt\n')
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('cooking/too.txt\nnotes/a.md\n')
+  expect(result.stdout).toContain('Backed up "notes, cooking/too.txt"')
+})
+
+test('reports one total of paths removed across all sources', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'keep.md'), 'keep\n')
+  await put(join(world.source, 'notes', 'gone.md'), 'gone\n')
+  await put(join(world.source, 'cooking', 'keep.txt'), 'keep\n')
+  await put(join(world.source, 'cooking', 'gone.txt'), 'gone\n')
+  await world.cli(['--repo', world.repo, 'notes', 'cooking'])
+  await rm(join(world.source, 'notes', 'gone.md'))
+  await rm(join(world.source, 'cooking', 'gone.txt'))
+
+  // Act
+  const result = await world.cli(['notes', 'cooking'])
+
+  // Assert
+  expect(result.stdout).toContain('Removed 2 paths missing from the source.')
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('cooking/keep.txt\nnotes/keep.md\n')
+})
+
+test.each([
+  ['cooking', 'cooking/recipes'],
+  ['cooking/too.txt', 'cooking'],
+])(
+  'rejects %j together with %j because one backup contains the other',
+  async (first, second) => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.source, 'cooking', 'too.txt'), 'recipe\n')
+    await put(join(world.source, 'cooking', 'recipes', 'cake.txt'), 'cake\n')
+
+    // Act / Assert
+    await expect(
+      world.cli(['--repo', world.repo, first, second]),
+    ).rejects.toThrow('Operands overlap in the backup')
+    expect(
+      await lstat(join(world.repo, 'cooking')).catch(() => undefined),
+    ).toBeUndefined()
+  },
+)
+
+test('rejects one source directory named twice through a symlinked parent', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'real', 'notes', 'a.md'), 'note\n')
+  await symlink(join(world.source, 'real'), join(world.source, 'alias'), 'dir')
+
+  // Act / Assert
+  await expect(
+    world.cli(['--repo', world.repo, 'real/notes', 'alias/notes']),
+  ).rejects.toThrow('Two operands select the same source')
+  expect(
+    await lstat(join(world.repo, 'real')).catch(() => undefined),
+  ).toBeUndefined()
+})
+
+test('rejects two sources whose names differ only in Unicode normalization', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'Café', 'a.md'), 'composed\n')
+  await put(join(world.source, 'Cafe\u0301', 'b.md'), 'decomposed\n')
+
+  // Act / Assert
+  await expect(
+    world.cli(['--repo', world.repo, 'Café', 'Cafe\u0301']),
+  ).rejects.toThrow('Operands overlap in the backup')
+  expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+})
+
+test('treats names that differ only in case as one backup exactly when the clone volume does', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'Notes', 'upper.md'), 'upper\n')
+  await put(join(world.source, 'notes', 'lower.md'), 'lower\n')
+  const foldsCase =
+    (await lstat(join(world.repo, '.GIT')).catch(() => undefined)) !== undefined
+
+  // Act
+  const result = world.cli(['--repo', world.repo, 'Notes', 'notes'])
+
+  // Assert
+  if (foldsCase)
+    await expect(result).rejects.toThrow('Operands overlap in the backup')
+  else {
+    await result
+    expect(
+      (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+        .stdout,
+    ).toBe('Notes/upper.md\nnotes/lower.md\n')
+  }
+})
+
+test('copies and deletes nothing when a later source is missing', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'keep.md'), 'keep\n')
+  await put(join(world.source, 'notes', 'gone.md'), 'gone\n')
+  await world.cli(['--repo', world.repo, 'notes'])
+  await rm(join(world.source, 'notes', 'gone.md'))
+  await put(join(world.source, 'notes', 'new.md'), 'new\n')
+  const head = (await world.git(['rev-parse', 'HEAD'])).stdout
+
+  // Act / Assert
+  await expect(world.cli(['notes', 'missing'])).rejects.toThrow(
+    'Backup failed during preflight',
+  )
+  expect(await readFile(join(world.repo, 'notes', 'gone.md'), 'utf8')).toBe(
+    'gone\n',
+  )
+  expect(
+    await lstat(join(world.repo, 'notes', 'new.md')).catch(() => undefined),
+  ).toBeUndefined()
+  expect((await world.git(['rev-parse', 'HEAD'])).stdout).toBe(head)
+})
+
+test('stops when a parent traversal in the source passes through a missing directory', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'a.md'), 'note\n')
+
+  // Act / Assert
+  await expect(
+    world.cli(['--repo', world.repo, 'missing/../notes']),
+  ).rejects.toThrow('Backup failed during preflight')
+  expect(
+    await lstat(join(world.repo, 'notes')).catch(() => undefined),
+  ).toBeUndefined()
+})
+
+test.skipIf(process.platform === 'win32')(
+  'names every destination when copying the second of two sources fails',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.repo, 'second', 'locked', 'keep.md'), 'retained\n')
+    await world.commit()
+    await put(join(world.source, 'first', 'a.md'), 'first\n')
+    await put(join(world.source, 'second', 'locked', 'keep.md'), 'retained\n')
+    await put(join(world.source, 'second', 'locked', 'new.md'), 'blocked\n')
+    const locked = join(world.repo, 'second', 'locked')
+    await chmod(locked, 0o500)
+    try {
+      // Act
+      const result = world.cli(['--repo', world.repo, 'first', 'second'])
+
+      // Assert
+      await expect(result).rejects.toThrow('Backup failed during copying')
+      await expect(result).rejects.toThrow(
+        'Affected destinations: "first", "second".',
+      )
+      expect((await world.git(['log', '--format=%s'])).stdout).toBe(
+        'fixture setup\n',
+      )
+    } finally {
+      // Restore fixture permissions so cleanup can remove the temporary directory.
+      await chmod(locked, 0o755)
+    }
+  },
+)
+
+test.skipIf(process.platform === 'win32')(
+  'prints recovery commands that leave a clone the next run accepts after a failed first backup',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.repo, 'seed.md'), 'seed\n')
+    await world.commit()
+    await put(join(world.source, '*'), 'literal star\n')
+    await put(join(world.source, 'notes', 'a.md'), 'note\n')
+    const hook = join(world.repo, '.git', 'hooks', 'pre-commit')
+    await put(hook, '#!/bin/sh\nexit 1\n')
+    await chmod(hook, 0o755)
+    const failure: unknown = await world
+      .cli(['--repo', world.repo, '*', 'notes'])
+      .catch((error: unknown) => error)
+    const message = failure instanceof Error ? failure.message : ''
+    const commands = message
+      .split('\n')
+      .filter((line) => line.startsWith('  git '))
+    await rm(hook)
+
+    // Act
+    for (const command of commands)
+      await runCommand('sh', ['-c', command], { env: world.env })
+    const retried = await world.cli(['*', 'notes'])
+
+    // Assert
+    expect(message).toContain(
+      "--literal-pathspecs rm -r --quiet --cached --ignore-unmatch -- '*' notes",
+    )
+    expect(commands).toHaveLength(6)
+    expect(retried.stdout).toContain('Backed up "*, notes"')
+    expect(
+      (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+        .stdout,
+    ).toBe('*\nnotes/a.md\nseed.md\n')
+  },
+)
+
+test.skipIf(process.platform === 'win32')(
+  'prints a restore command for a destination the clone already committed',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.source, 'notes', 'a.md'), 'first\n')
+    await world.cli(['--repo', world.repo, 'notes'])
+    await put(join(world.source, 'notes', 'a.md'), 'second\n')
+    await put(join(world.source, 'notes', 'b.md'), 'added\n')
+    const hook = join(world.repo, '.git', 'hooks', 'pre-commit')
+    await put(hook, '#!/bin/sh\nexit 1\n')
+    await chmod(hook, 0o755)
+    const failure: unknown = await world
+      .cli(['notes'])
+      .catch((error: unknown) => error)
+    const message = failure instanceof Error ? failure.message : ''
+
+    // Act
+    for (const command of message
+      .split('\n')
+      .filter((line) => line.startsWith('  git ')))
+      await runCommand('sh', ['-c', command], { env: world.env })
+
+    // Assert
+    expect(message).toContain(
+      '--literal-pathspecs restore --staged --worktree -- notes',
+    )
+    expect(await readFile(join(world.repo, 'notes', 'a.md'), 'utf8')).toBe(
+      'first\n',
+    )
+    expect((await world.git(['status', '--porcelain'])).stdout).toBe('')
+  },
+)
 
 test('rejects metadata aliases before writing any selected content', async () => {
   // Arrange
@@ -450,7 +715,7 @@ test('reports failed commit recovery and leaves copied content available for man
 
   // Act / Assert
   await expect(world.cli(['--repo', world.repo, 'foo.md'])).rejects.toThrow(
-    'repair or commit the changes manually',
+    'No push was attempted and no files were rolled back',
   )
   expect(await readFile(join(world.repo, 'foo.md'), 'utf8')).toBe(
     'keep after failure\n',
@@ -491,6 +756,7 @@ test.each([
     const world = await createWorld()
     await put(join(world.source, 'cooking', 'too.txt'), 'selected recipe\n')
     await put(join(world.source, 'cooking', 'other.txt'), 'not selected\n')
+    await mkdir(join(world.source, 'cooking', 'recipes'))
     // Act
     const result = await world.cli(['--repo', world.repo, input])
     const restored = await recover(world)
@@ -891,9 +1157,9 @@ test('drops a tracked skill removed from a .claude directory the clone ignores w
       .stdout,
   ).toBe('.gitignore\nzumen-fe/.claude/skills/keep/SKILL.md\n')
   expect(
-    await lstat(
-      join(world.repo, 'zumen-fe', '.claude', 'skills', 'old'),
-    ).catch(() => undefined),
+    await lstat(join(world.repo, 'zumen-fe', '.claude', 'skills', 'old')).catch(
+      () => undefined,
+    ),
   ).toBeUndefined()
   expect(
     await readFile(

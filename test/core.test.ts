@@ -71,31 +71,54 @@ test('rejects divergent remote history without overwriting local files or force 
   )
 })
 
-test.each(['notes', 'notes/file.md'])(
-  'rechecks a destination directory replaced by a symlink during fast-forward (%s)',
-  async (selection) => {
-    // Arrange
-    const world = await createWorld()
-    await put(join(world.source, 'notes', 'file.md'), 'initial\n')
-    await world.cli(['--repo', world.repo, 'notes'])
-    const initial = (await world.git(['rev-parse', 'HEAD'])).stdout.trim()
-    await mkdir(join(world.root, 'outside'))
-    await rm(join(world.repo, 'notes'), { recursive: true })
-    await symlink(join(world.root, 'outside'), join(world.repo, 'notes'), 'dir')
-    await world.commit('remote replaces directory with link')
-    await world.git(['push', 'origin', 'main'])
-    await world.git(['reset', '--hard', initial])
-    await put(join(world.source, 'notes', 'file.md'), 'must not escape\n')
+test('rejects a file whose parent directory became a symlink during fast-forward', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'file.md'), 'initial\n')
+  await world.cli(['--repo', world.repo, 'notes'])
+  const initial = (await world.git(['rev-parse', 'HEAD'])).stdout.trim()
+  await mkdir(join(world.root, 'outside'))
+  await rm(join(world.repo, 'notes'), { recursive: true })
+  await symlink(join(world.root, 'outside'), join(world.repo, 'notes'), 'dir')
+  await world.commit('remote replaces directory with link')
+  await world.git(['push', 'origin', 'main'])
+  await world.git(['reset', '--hard', initial])
+  await put(join(world.source, 'notes', 'file.md'), 'must not escape\n')
 
-    // Act / Assert
-    await expect(world.cli([selection])).rejects.toThrow('entry type conflicts')
-    expect(
-      await lstat(join(world.root, 'outside', 'file.md')).catch(
-        () => undefined,
-      ),
-    ).toBeUndefined()
-  },
-)
+  // Act / Assert
+  await expect(world.cli(['notes/file.md'])).rejects.toThrow(
+    'entry type conflicts',
+  )
+  expect(
+    await lstat(join(world.root, 'outside', 'file.md')).catch(() => undefined),
+  ).toBeUndefined()
+})
+
+test('replaces the selected directory itself when a fast-forward turned it into a symlink', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'file.md'), 'initial\n')
+  await world.cli(['--repo', world.repo, 'notes'])
+  const initial = (await world.git(['rev-parse', 'HEAD'])).stdout.trim()
+  await mkdir(join(world.root, 'outside'))
+  await rm(join(world.repo, 'notes'), { recursive: true })
+  await symlink(join(world.root, 'outside'), join(world.repo, 'notes'), 'dir')
+  await world.commit('remote replaces directory with link')
+  await world.git(['push', 'origin', 'main'])
+  await world.git(['reset', '--hard', initial])
+  await put(join(world.source, 'notes', 'file.md'), 'stays in the clone\n')
+
+  // Act
+  await world.cli(['notes'])
+
+  // Assert
+  expect(
+    await lstat(join(world.root, 'outside', 'file.md')).catch(() => undefined),
+  ).toBeUndefined()
+  expect(
+    (await world.git(['show', 'main:notes/file.md'], world.remote)).stdout,
+  ).toBe('stays in the clone\n')
+})
 
 test('detects source bytes changed after preflight and reports a copy failure without pushing', async () => {
   // Arrange
@@ -108,7 +131,7 @@ test('detects source bytes changed after preflight and reports a copy failure wi
     repository,
     signal,
   )
-  await validateDestination(source, repository, signal)
+  await validateDestination([source], repository, signal)
   await put(join(world.source, 'foo.md'), 'after\n')
 
   // Act / Assert
@@ -267,7 +290,7 @@ test('detects mapped source mutation between preflight and copy without pushing'
   const path = join(world.source, 'cooking', 'too.txt')
   await put(path, 'before\n')
   const source = await scanSource(path, repository, signal, 'cooking/too.txt')
-  await validateDestination(source, repository, signal)
+  await validateDestination([source], repository, signal)
   await put(path, 'after\n')
   // Act / Assert
   await expect(copySource(source, repository, signal)).rejects.toThrow(
@@ -295,7 +318,7 @@ test.each(['outside', 'inside'])(
       signal,
       'cooking/recipes/too.txt',
     )
-    await validateDestination(source, repository, signal)
+    await validateDestination([source], repository, signal)
     const linkTarget = join(
       target === 'outside' ? world.root : world.repo,
       'elsewhere',
@@ -330,7 +353,7 @@ test.each(['too.txt', 'cooking/too.txt'])(
     const path = join(world.source, selected)
     await put(path, 'must not escape\n')
     const source = await scanSource(path, repository, signal, selected)
-    await validateDestination(source, repository, signal)
+    await validateDestination([source], repository, signal)
     const outside = join(world.root, 'outside')
     await mkdir(outside)
     await rename(world.repo, join(world.root, 'original-vault'))
@@ -365,7 +388,7 @@ test('preserves a mapped source-parent alias through copy and stability rescan',
     signal,
     'cooking/too.txt',
   )
-  const plan = await validateDestination(source, repository, signal)
+  const plan = await validateDestination([source], repository, signal)
   // Act
   await copySource(source, repository, signal)
   const changed = await stageSource(plan, repository, signal)
@@ -460,33 +483,25 @@ test.skipIf(process.platform === 'win32')(
 
 // Generated by /ship Step 7.
 // Value: protects=mapped copies reject same-byte source identity changes before staging; fails_when=the mapped stability rescan is skipped or compares only copied bytes; why_new=existing mutation tests change bytes and fail before the final source rescan; seam=none
-test(
-  'rejects a mapped source replaced with identical bytes after preflight before staging',
-  async () => {
-    // Arrange
-    const world = await createWorld()
-    const signal = new AbortController().signal
-    const repository = await readRepository(world.repo, signal)
-    const file = join(world.source, 'cooking', 'too.txt')
-    await put(file, 'selected recipe\n')
-    const source = await scanSource(
-      file,
-      repository,
-      signal,
-      'cooking/too.txt',
-    )
-    await validateDestination(source, repository, signal)
-    // Keep the original inode alive so replacement cannot reuse its identity.
-    await rename(file, join(world.root, 'original-too.txt'))
-    await put(file, 'selected recipe\n')
+test('rejects a mapped source replaced with identical bytes after preflight before staging', async () => {
+  // Arrange
+  const world = await createWorld()
+  const signal = new AbortController().signal
+  const repository = await readRepository(world.repo, signal)
+  const file = join(world.source, 'cooking', 'too.txt')
+  await put(file, 'selected recipe\n')
+  const source = await scanSource(file, repository, signal, 'cooking/too.txt')
+  await validateDestination([source], repository, signal)
+  // Keep the original inode alive so replacement cannot reuse its identity.
+  await rename(file, join(world.root, 'original-too.txt'))
+  await put(file, 'selected recipe\n')
 
-    // Act / Assert
-    await expect(copySource(source, repository, signal)).rejects.toThrow(
-      'Source changed during copying: "cooking/too.txt"',
-    )
-    expect(
-      await readFile(join(world.repo, 'cooking', 'too.txt'), 'utf8'),
-    ).toBe('selected recipe\n')
-    expect((await world.git(['diff', '--cached', '--name-only'])).stdout).toBe('')
-  },
-)
+  // Act / Assert
+  await expect(copySource(source, repository, signal)).rejects.toThrow(
+    'Source changed during copying: "cooking/too.txt"',
+  )
+  expect(await readFile(join(world.repo, 'cooking', 'too.txt'), 'utf8')).toBe(
+    'selected recipe\n',
+  )
+  expect((await world.git(['diff', '--cached', '--name-only'])).stdout).toBe('')
+})

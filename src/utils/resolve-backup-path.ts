@@ -1,7 +1,24 @@
+import { lstat, realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, isAbsolute, parse, relative, resolve, sep } from 'node:path'
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  parse,
+  relative,
+  resolve,
+  sep,
+} from 'node:path'
 import { isWithin } from './is-within'
 import { metadataAlias } from './metadata-alias'
+
+type BackupPath = {
+  /** Lexically normalized absolute source location. */
+  path: string
+  /** Slash-separated destination root below the clone. */
+  name: string
+}
 
 /** Maps the selected source to a repository-relative destination before {@link scanSource} canonicalizes its parent.
  * Relative selections retain their invocation-directory hierarchy; absolute selections beneath home retain their home hierarchy.
@@ -14,7 +31,21 @@ import { metadataAlias } from './metadata-alias'
 export function resolveBackupPath(
   input: string,
   options: { cwd?: string; home?: string } = {},
-): { path: string; name: string } {
+): BackupPath {
+  const { path, name } = mapOperand(input, options)
+  return { path, name }
+}
+
+/** Shares one reading of the operand between {@link resolveBackupPath} and {@link resolveSourcePath}.
+ * @param input - Source spelling supplied to the CLI.
+ * @param options - Explicit lexical bases for deterministic callers and tests.
+ * @returns The lexical mapping plus the absolute operand with its original dot components.
+ * @example mapOperand('link/../notes', { cwd: '/work', home: '/home/user' }).operand // => '/work/link/../notes'
+ */
+function mapOperand(
+  input: string,
+  options: { cwd?: string; home?: string },
+): BackupPath & { operand: string } {
   if (!input) throw new Error('The source path cannot be empty.')
   // A drive-relative Windows path depends on hidden per-drive working directories.
   if (sep === '\\' && /^[a-z]:($|[^\\/])/i.test(input))
@@ -60,5 +91,61 @@ export function resolveBackupPath(
       ? relative(home, path) || basename(path)
       : basename(path)
     : relative(cwd, path) || basename(path)
-  return { path, name: name.split(sep).join('/') }
+  // A drive-less rooted Windows operand takes its drive from the working directory.
+  const operand =
+    sep === '\\' && needsWorkingDirectory && absolute
+      ? parse(cwd).root.replace(/[\\/]+$/, '') + raw
+      : raw
+  return { path, name: name.split(sep).join('/'), operand }
+}
+
+/** Resolves a directory that {@link resolveSourcePath} is about to traverse.
+ * @param path - Directory named by the operand so far.
+ * @returns Its physical location.
+ * @throws An ENOTDIR error when a file is used as a directory.
+ * @example await sourceDirectory('/work/notes')
+ */
+async function sourceDirectory(path: string): Promise<string> {
+  const physical = await realpath(path)
+  if (!(await lstat(physical)).isDirectory())
+    throw Object.assign(new Error(`Not a directory: ${JSON.stringify(path)}`), {
+      code: 'ENOTDIR',
+    })
+  return physical
+}
+
+/** Finds the entry the operating system selects for an operand, for {@link scanSource}; the lexical path can name another directory when '..' follows a symlink.
+ * @param input - Source spelling supplied to the CLI.
+ * @param options - Explicit lexical bases for deterministic callers and tests.
+ * @returns The physical parent joined with the leaf name, so a selected leaf symlink stays a link.
+ * @throws When a component is missing, a file is used as a directory, or the operand selects a filesystem root.
+ * @example await resolveSourcePath('linked-directory/../notes', { cwd: '/work' }) // => '/target-parent/notes'
+ */
+export async function resolveSourcePath(
+  input: string,
+  options: { cwd?: string; home?: string } = {},
+): Promise<string> {
+  const { operand } = mapOperand(input, options)
+  const root = parse(operand).root
+  const components = operand
+    .slice(root.length)
+    .split(sep === '\\' ? /[\\/]+/ : /\/+/)
+    .filter(Boolean)
+  const leaf = components.at(-1)
+  const selectsDirectory = leaf === undefined || leaf === '.' || leaf === '..'
+  let path = root
+  for (const component of components) {
+    // Resolve a link before climbing its parent; a lexical '..' would stay beside the link.
+    if (component === '..') path = dirname(await sourceDirectory(path))
+    else if (component === '.') path = await sourceDirectory(path)
+    else path = join(path, component)
+  }
+  const physical = selectsDirectory
+    ? path
+    : join(await realpath(dirname(path)), basename(path))
+  if (physical === parse(physical).root)
+    throw new Error(
+      `The source cannot be a filesystem root: ${JSON.stringify(input)}`,
+    )
+  return physical
 }
