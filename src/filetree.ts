@@ -209,8 +209,17 @@ export async function scanSource(
     const written = await realpath(dirname(resolved))
       .then((parent) => join(parent, basename(resolved)))
       .catch(() => undefined)
+    // Compared by identity: a case-insensitive volume returns the stored spelling, which may differ from the written one.
+    const [writtenStats, reachedStats] = await Promise.all([
+      written === undefined ? undefined : maybeLstat(written),
+      maybeLstat(path),
+    ])
     // The destination is named from the path as written, so content from elsewhere would replace an unrelated backup.
-    if (written !== path)
+    if (
+      reachedStats &&
+      (writtenStats?.ino !== reachedStats.ino ||
+        writtenStats.dev !== reachedStats.dev)
+    )
       throw new Error(
         `The source ${JSON.stringify(input)} reaches ${JSON.stringify(path)} through a symlink, which is not the path as written. Pass that location directly.`,
       )

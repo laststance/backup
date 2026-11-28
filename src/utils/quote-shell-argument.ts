@@ -10,7 +10,7 @@
  */
 export function quoteShellArgument(argument: string): string {
   if (process.platform === 'win32')
-    return /^[\w@+=:,.\\/-]+$/.test(argument)
+    return /^[\w+=:.\\/-]+$/.test(argument)
       ? argument
       : `'${argument.replaceAll("'", "''")}'`
   if (/^[\w@%+=:,./-]+$/.test(argument)) return argument

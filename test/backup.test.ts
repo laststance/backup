@@ -1267,3 +1267,18 @@ test('keeps redundant home-prefix separators equivalent to the home-contained ab
     ).stdout.trim(),
   ).toBe('1')
 })
+
+test('backs up a directory selected with a trailing dot component under its own name', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'a.md'), 'note\n')
+
+  // Act
+  await world.cli(['--repo', world.repo, 'notes/.'])
+
+  // Assert
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('notes/a.md\n')
+})
