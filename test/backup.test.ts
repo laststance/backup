@@ -1,8 +1,10 @@
 import { expect, test } from 'bun:test'
 import {
   chmod,
+  link,
   lstat,
   mkdir,
+  readdir,
   readFile,
   readlink,
   rename,
@@ -11,7 +13,7 @@ import {
   truncate,
   writeFile,
 } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { version } from '../package.json'
 import { runCommand } from '../src/utils/run-command'
 import { createWorld, put, recover, useFixtures } from './helpers'
@@ -1282,3 +1284,80 @@ test('backs up a directory selected with a trailing dot component under its own 
       .stdout,
   ).toBe('notes/a.md\n')
 })
+
+test('keeps a local file on disk and the next backup clean after the source stops ignoring it', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', '.gitignore'), '*.log\n')
+  await put(join(world.source, 'notes', 'a.md'), 'a\n')
+  await world.cli(['--repo', world.repo, 'notes'])
+  await put(join(world.repo, 'notes', 'debug.log'), 'local debug output\n')
+  await put(join(world.source, 'notes', '.gitignore'), '*.tmp\n')
+
+  // Act
+  const second = await world.cli(['notes'])
+  const third = await world.cli(['notes'])
+
+  // Assert
+  expect(second.stdout).toContain(
+    'Backed up "notes" to test-owner/private-backup',
+  )
+  expect(third.stdout).toContain('Unchanged')
+  expect(await readFile(join(world.repo, 'notes', 'debug.log'), 'utf8')).toBe(
+    'local debug output\n',
+  )
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('notes/.gitignore\nnotes/a.md\n')
+})
+
+test('deletes a removed file from the clone when it is a hard link to a file the source keeps', async () => {
+  // Arrange
+  const world = await createWorld()
+  await put(join(world.source, 'notes', 'keep.md'), 'same bytes\n')
+  await put(join(world.source, 'notes', 'old.md'), 'same bytes\n')
+  await world.cli(['--repo', world.repo, 'notes'])
+  await rm(join(world.repo, 'notes', 'old.md'))
+  await link(
+    join(world.repo, 'notes', 'keep.md'),
+    join(world.repo, 'notes', 'old.md'),
+  )
+  await rm(join(world.source, 'notes', 'old.md'))
+
+  // Act
+  const second = await world.cli(['notes'])
+  const third = await world.cli(['notes'])
+
+  // Assert
+  expect(second.stdout).toContain('Removed 1 path missing from the source')
+  expect(third.stdout).toContain('Unchanged')
+  expect(await readdir(join(world.repo, 'notes'))).toEqual(['keep.md'])
+  expect(
+    (await world.git(['ls-tree', '-r', '--name-only', 'main'], world.remote))
+      .stdout,
+  ).toBe('notes/keep.md\n')
+})
+
+test.skipIf(process.platform === 'linux')(
+  'rejects the clone itself as a source when it is written in another letter case',
+  async () => {
+    // Arrange
+    const world = await createWorld()
+    await put(join(world.source, 'notes', 'a.md'), 'a\n')
+    await world.cli(['--repo', world.repo, 'notes'])
+    const respelled = join(
+      dirname(world.repo),
+      basename(world.repo).toUpperCase(),
+    )
+
+    // Act
+    const result = world.cli([respelled])
+
+    // Assert
+    expect(respelled).not.toBe(world.repo)
+    await expect(result).rejects.toThrow(
+      'Source and destination/metadata directories must not overlap.',
+    )
+  },
+)

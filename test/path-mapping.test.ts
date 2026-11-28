@@ -262,3 +262,27 @@ test('rejects an operand that treats a regular file as a directory before climbi
     await rm(fixture, { recursive: true, force: true })
   }
 })
+
+test.skipIf(windows)(
+  'selects a regular file whose name ends with a backslash on POSIX',
+  async () => {
+    // Arrange
+    const fixture = await realpath(
+      await mkdtemp(join(tmpdir(), 'backup-root-test-')),
+    )
+    try {
+      await writeFile(join(fixture, 'notes\\'), 'file\n')
+
+      // Act
+      const physical = await resolveSourcePath('notes\\', {
+        cwd: fixture,
+        home,
+      })
+
+      // Assert
+      expect(physical).toBe(join(fixture, 'notes\\'))
+    } finally {
+      await rm(fixture, { recursive: true, force: true })
+    }
+  },
+)

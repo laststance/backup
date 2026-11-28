@@ -7,7 +7,7 @@
 - Record the sources as they are at run time again. A directory backup deletes tracked files the source no longer contains, as in 0.4.0. This is a breaking change from 0.5.0, which copied like `cp -R` and kept those files. Read "Upgrading from 0.5.0" in the README before the first run.
 - Return to the 0.4.0 path mapping: relative sources keep their path below the working directory, `~/…` and absolute sources inside home keep their path below home, other absolute sources use their basename. The 0.5.0 basename mapping and the `dir/.` merge into the clone root are removed.
 - Replace a destination entry whose type differs from the source instead of rejecting the backup. A replacement deletes tracked files only. The run stops before changing the clone when it would have to delete something Git does not track.
-- Stop before copying or deleting anything when any source is missing or unreadable. 0.5.0 copied the remaining sources.
+- Stop before the backup copies or deletes anything when any source is missing or unreadable. 0.5.0 copied the remaining sources. Synchronization runs first, so the clone may already have been fast-forwarded to the remote, including files the remote deleted.
 - No longer run the host's `cp`. Collisions, type changes and permissions follow the same rules on macOS, Linux and Windows.
 
 ### Added
@@ -23,6 +23,11 @@
 ### Security
 
 - Never follow a symlink at or below a selected destination: it is unlinked and the source's entry is written in its place.
+
+## [0.5.0.0] - 2026-11-18
+
+- Copy one or more operands into the registered clone with native `cp -R` and publish their combined result in one commit. Nested file operands now use their basename. Use `dir/.` to merge directory contents into the clone root.
+- Retain destination-only files when merging directories. Existing files take the overwrite behavior and permissions of the host's `cp -R`. A failed copy can leave partial local results and stops before commit or push.
 
 ## [0.4.0.0] - 2026-11-10
 

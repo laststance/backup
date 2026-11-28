@@ -792,3 +792,14 @@ test.skipIf(process.platform !== 'win32')(
     expect(quoted).toBe("'$(calc) it''s %TEMP%'")
   },
 )
+
+test.skipIf(process.platform !== 'win32')(
+  'quotes a recovery path for PowerShell so a typographic apostrophe in a filename cannot end the argument',
+  () => {
+    // Arrange / Act
+    const quoted = quoteShellArgument('notes’; Write-Output INJECTED; #')
+
+    // Assert
+    expect(quoted).toBe("'notes’’; Write-Output INJECTED; #'")
+  },
+)

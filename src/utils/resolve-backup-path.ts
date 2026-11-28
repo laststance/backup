@@ -141,7 +141,9 @@ export async function resolveSourcePath(
     else path = join(path, component)
   }
   // A trailing separator asks for a directory, so a regular file there is an error as it is for the OS.
-  if (!selectsDirectory && /[\\/]$/.test(operand)) await sourceDirectory(path)
+  // A backslash separates components only on Windows; elsewhere it can end a file name.
+  if (!selectsDirectory && (sep === '\\' ? /[\\/]$/ : /\/$/).test(operand))
+    await sourceDirectory(path)
   const physical = selectsDirectory
     ? path
     : join(await realpath(dirname(path)), basename(path))

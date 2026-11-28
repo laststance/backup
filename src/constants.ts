@@ -7,6 +7,8 @@ export const PRIVATE_DIRECTORY_MODE = 0o700
 export const PRIVATE_FILE_MODE = 0o600
 // Git records only the owner's execute bit for a regular file.
 export const EXECUTABLE_MODE_MASK = 0o100
+// The clone's owner reads every copied file back to verify it.
+export const OWNER_READ_MODE_MASK = 0o400
 export const MIN_GIT_MAJOR_VERSION = 2
 export const MIN_GIT_MINOR_VERSION = 31
 export const INTERRUPTED_EXIT_CODE = 130

@@ -104,7 +104,7 @@ This last command recovers bytes only; use the checkout procedure for symlinks a
 
 Errors identify the failed phase and exit nonzero. Git/gh commands time out after two minutes. The CLI never reports an unconfirmed push as successful.
 
-A failure before copying starts (validation, synchronization, preflight) leaves the clone's files and index as they were; the branch may already have been fast-forwarded to the remote. If copying, staging, or committing fails, copied files, deletions and index changes from any of the sources may remain, with no push. Nothing is rolled back. The error lists every destination of the run and prints the commands for it, quoted for your shell and with literal pathspecs:
+Synchronization runs before the sources are read and fast-forwards the branch, working tree and index to the remote. A failure before copying starts (validation, preflight) changes nothing beyond that fast-forward. If copying, staging, or committing fails, copied files, deletions and index changes from any of the sources may remain, with no push. Nothing is rolled back. The error lists every destination of the run and prints the commands for it, quoted for your shell and with literal pathspecs:
 
 1. Inspect: `git status --short --ignored`, `git diff`, `git diff --cached`.
 2. Undo changes to tracked paths: `git restore --staged --worktree -- <destination>` for a destination the previous commit contains, or `git rm -r --cached --ignore-unmatch -- <destination>` for a first backup. This applies only while HEAD has not advanced; the error names the commit to compare with.

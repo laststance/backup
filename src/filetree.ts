@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 import {
   appendFile,
+  chmod,
   copyFile,
   cp,
   link,
@@ -23,6 +24,7 @@ import type { Repository } from './git'
 import { git } from './git'
 import {
   EXECUTABLE_MODE_MASK,
+  OWNER_READ_MODE_MASK,
   MAX_FILE_SIZE_BYTES,
   NANOSECONDS_PER_MILLISECOND,
 } from './constants'
@@ -78,6 +80,9 @@ export type Plan = {
   readonly replacedIndexPaths: ReadonlySet<string>
   readonly [planned]: true
 }
+
+/** Ignored paths under the selection before {@link copySources} wrote anything, read by {@link stageSource}. */
+const ignoredBeforeCopy = new WeakMap<Plan, Set<string>>()
 
 function withinDestinationRoot(source: Source, path: string): boolean {
   return path === source.name || path.startsWith(`${source.name}/`)
@@ -224,11 +229,15 @@ export async function scanSource(
         `The source ${JSON.stringify(input)} reaches ${JSON.stringify(path)} through a symlink, which is not the path as written. Pass that location directly.`,
       )
   }
+  // A case-insensitive volume reaches a directory under another spelling of its leaf; compare the stored spelling.
+  const stored = (await maybeLstat(path))?.isDirectory()
+    ? await realpath(path)
+    : path
   if (
-    isWithin(repository.directory, path) ||
-    isWithin(path, repository.directory) ||
+    isWithin(repository.directory, stored) ||
+    isWithin(stored, repository.directory) ||
     [repository.gitDirectory, repository.commonDirectory].some(
-      (metadata) => isWithin(metadata, path) || isWithin(path, metadata),
+      (metadata) => isWithin(metadata, stored) || isWithin(stored, metadata),
     )
   ) {
     throw new Error(
@@ -774,6 +783,7 @@ export async function copySource(
   // Read the index only from the validated clone, never from a directory substituted at its path.
   await assertCloneRoot(source.name, repository)
   const indexedBlobs = await readIndexedBlobs([source], repository, signal)
+  let ignoresFileMode: boolean | undefined
   for (const [path, entry] of source.entries) {
     signal.throwIfAborted()
     // Manifest destinations are not source paths: only the suffix below the selected root belongs to the origin.
@@ -784,6 +794,22 @@ export async function copySource(
     const indexed = indexedBlobs.get(path)
     // The clean worktree already holds these exact bytes; skipping writes nothing through a possibly swapped parent.
     if (indexed?.oid === entry.oid && indexed.mode === entry.mode) continue
+    // With core.fileMode=false Git keeps the recorded mode, so a differing executable bit never needs a rewrite.
+    if (
+      indexed?.oid === entry.oid &&
+      entry.kind === 'file' &&
+      (indexed.mode === '100644' || indexed.mode === '100755')
+    ) {
+      ignoresFileMode ??=
+        (
+          await git(
+            repository.directory,
+            ['config', '--bool', '--default', 'true', 'core.fileMode'],
+            signal,
+          )
+        ).stdout.trim() === 'false'
+      if (ignoresFileMode) continue
+    }
     const suffix =
       path === source.name ? '' : path.slice(source.name.length + 1)
     const origin = suffix
@@ -833,6 +859,15 @@ export async function copySource(
       const bumped = new Date(Date.now() + 2_000)
       // lutimes: a source that became a link after the scan must not have its target's times changed.
       await lutimes(destination, bumped, bumped)
+      if (entry.kind === 'file' && process.platform !== 'win32') {
+        const written = await lstat(destination)
+        // A source readable only through its group or other bits is copied without owner read, and the clone's owner could not verify it.
+        if (written.isFile() && !(written.mode & OWNER_READ_MODE_MASK))
+          await chmod(
+            destination,
+            (written.mode & 0o7777) | OWNER_READ_MODE_MASK,
+          )
+      }
       const copied = await readEntry(
         destination,
         await lstat(destination, { bigint: true }),
@@ -891,6 +926,23 @@ export async function copySources(
     new Error(
       `Destination entry changed before it could be replaced: ${JSON.stringify(path)}`,
     )
+  let touchesIgnoreFile = plan.removals.size + plan.replacedIndexPaths.size > 0
+  for (const source of plan.sources) {
+    if (touchesIgnoreFile) break
+    for (const path of source.entries.keys())
+      if (path === '.gitignore' || path.endsWith('/.gitignore')) {
+        touchesIgnoreFile = true
+        break
+      }
+  }
+  // Replacing or rewriting an ignore file makes Git report the files it hid as untracked, so list them first.
+  if (touchesIgnoreFile) {
+    const ignored = new Set<string>()
+    for (const path of await pathsWithStatus(repository, signal, 'ignored'))
+      if (plan.sources.some((source) => withinDestinationRoot(source, path)))
+        ignored.add(path)
+    ignoredBeforeCopy.set(plan, ignored)
+  }
   for (const [path, replacement] of plan.replacements) {
     signal.throwIfAborted()
     await assertCloneRoot(path, repository)
@@ -925,6 +977,37 @@ export async function copySources(
     await copySource(source, repository, signal)
 }
 
+/** Tells one directory entry reached under two spellings from two hard links to one file, for {@link classifyRemovals}.
+ * @param first - Absolute path of one name.
+ * @param second - Absolute path of the other name, with the same inode.
+ * @returns True when both names sit in one directory that lists that inode once.
+ * @example await isSameDirectoryEntry('/vault/notes/café.md', '/vault/notes/cafe\u0301.md') // => true on APFS
+ */
+async function isSameDirectoryEntry(
+  first: string,
+  second: string,
+): Promise<boolean> {
+  const [firstParent, secondParent, target] = await Promise.all([
+    maybeLstat(dirname(first)),
+    maybeLstat(dirname(second)),
+    maybeLstat(first),
+  ])
+  if (
+    !firstParent ||
+    !secondParent ||
+    !target ||
+    firstParent.dev !== secondParent.dev ||
+    firstParent.ino !== secondParent.ino
+  )
+    return false
+  let names = 0
+  for (const name of await readdir(dirname(first))) {
+    const entry = await maybeLstat(join(dirname(first), name))
+    if (entry && entry.dev === target.dev && entry.ino === target.ino) names++
+  }
+  return names === 1
+}
+
 /**
  * Volumes such as APFS store one entry for some distinct Unicode names. Deleting the old name would delete the file {@link copySource} just wrote under the source name.
  */
@@ -934,7 +1017,9 @@ async function classifyRemovals(
   removals: ReadonlySet<string>,
   signal: AbortSignal,
 ): Promise<{ unlink: string[]; indexOnly: string[]; keptPaths: string[] }> {
-  const keptInodes = new Map<string, string>()
+  const absolute = (path: string) =>
+    join(repository.directory, ...path.split('/'))
+  const keptInodes = new Map<string, string[]>()
   for (const source of sources)
     for (const [path, entry] of source.entries) {
       if (entry.kind === 'directory') continue
@@ -943,12 +1028,13 @@ async function classifyRemovals(
         join(repository.directory, ...path.split('/')),
       )
       if (!stats) continue
-      keptInodes.set(`${stats.dev}:${stats.ino}`, path)
+      const inode = `${stats.dev}:${stats.ino}`
+      keptInodes.set(inode, [...(keptInodes.get(inode) ?? []), path])
     }
   const unlink: string[] = []
   const indexOnly: string[] = []
   const keptPaths = new Set<string>()
-  const unlinkedInodes = new Set<string>()
+  const unlinkedInodes = new Map<string, string>()
   for (const path of removals) {
     signal.throwIfAborted()
     const stats = await maybeLstat(
@@ -959,14 +1045,25 @@ async function classifyRemovals(
       continue
     }
     const inode = `${stats.dev}:${stats.ino}`
-    const kept = keptInodes.get(inode)
-    if (kept || unlinkedInodes.has(inode)) {
+    // One inode is either one entry under two spellings or two hard links; only a hard link is deleted by name.
+    let kept: string | undefined
+    for (const candidate of keptInodes.get(inode) ?? [])
+      if (await isSameDirectoryEntry(absolute(path), absolute(candidate))) {
+        kept = candidate
+        break
+      }
+    const unlinked = unlinkedInodes.get(inode)
+    if (
+      kept !== undefined ||
+      (unlinked !== undefined &&
+        (await isSameDirectoryEntry(absolute(path), absolute(unlinked))))
+    ) {
       indexOnly.push(path)
-      if (kept) keptPaths.add(kept)
+      if (kept !== undefined) keptPaths.add(kept)
       continue
     }
     unlink.push(path)
-    unlinkedInodes.add(inode)
+    if (unlinked === undefined) unlinkedInodes.set(inode, path)
   }
   return { unlink, indexOnly, keptPaths: [...keptPaths] }
 }
@@ -1081,7 +1178,8 @@ async function appendRevealedIgnoresToExclude(
       escaped += ' \\*?[]'.includes(character) ? `\\${character}` : character
     patterns.push(`/${escaped}`)
   }
-  const excludePath = join(repository.gitDirectory, 'info', 'exclude')
+  // Git reads info/exclude from the common directory, which differs from the Git directory in a linked worktree.
+  const excludePath = join(repository.commonDirectory, 'info', 'exclude')
   await mkdir(dirname(excludePath), { recursive: true })
   let existing = ''
   try {
@@ -1114,7 +1212,8 @@ export async function stageSource(
   const { sources, removals, replacedIndexPaths } = plan
   const withinSelection = (path: string) =>
     sources.some((source) => withinDestinationRoot(source, path))
-  const ignoredBeforeRemoval = new Set<string>()
+  const recorded = ignoredBeforeCopy.get(plan)
+  const ignoredBeforeRemoval = recorded ?? new Set<string>()
   if (removals.size || replacedIndexPaths.size) {
     const checked = new Set<string>()
     for (const path of removals)
@@ -1124,8 +1223,10 @@ export async function stageSource(
         await checkDestinationDirectory(ancestor, repository)
         checked.add(ancestor)
       }
-    for (const path of await pathsWithStatus(repository, signal, 'ignored'))
-      if (withinSelection(path)) ignoredBeforeRemoval.add(path)
+    // Only a caller that staged without {@link copySources} reaches this later, less complete listing.
+    if (!recorded)
+      for (const path of await pathsWithStatus(repository, signal, 'ignored'))
+        if (withinSelection(path)) ignoredBeforeRemoval.add(path)
     const { unlink, indexOnly, keptPaths } = await classifyRemovals(
       sources,
       repository,
