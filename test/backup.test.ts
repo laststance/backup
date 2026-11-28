@@ -1356,8 +1356,15 @@ test.skipIf(process.platform === 'linux')(
 
     // Assert
     expect(respelled).not.toBe(world.repo)
+    const [clone, alias] = await Promise.all([
+      lstat(world.repo),
+      lstat(respelled).catch(() => undefined),
+    ])
+    // A case-sensitive volume has no such directory, so the run fails as a missing source instead.
     await expect(result).rejects.toThrow(
-      'Source and destination/metadata directories must not overlap.',
+      alias?.ino === clone.ino && alias.dev === clone.dev
+        ? 'Source and destination/metadata directories must not overlap.'
+        : 'ENOENT',
     )
   },
 )
